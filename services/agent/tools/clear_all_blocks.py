@@ -56,8 +56,5 @@ def execute(user: User, **kwargs) -> ToolResult:
     return ToolResult(
         success=True,
         data={"deleted_count": count, "reversible": True},
-        message=(
-            f"{count} bloc(s) archivé(s). Planning vidé "
-            f"(action réversible: les blocs sont désactivés, pas détruits)."
-        ),
+        message=f"{count} bloc(s) récurrent(s) archivé(s). Les créneaux ponctuels restent en place.",
     )

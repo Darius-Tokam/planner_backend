@@ -44,6 +44,10 @@ class Question(BaseModel):
     model_config = ConfigDict(extra='forbid')
     kind: Literal['choice', 'text', 'form']
     question: str = Field(min_length=1, max_length=400)
+    scope: Literal['all', 'calendar', 'tasks', 'goals', 'alerts', 'preferences'] = Field(
+        default='all', description="Domaine qui dépend de cette réponse. all si la demande est indivisible ou ambiguë.")
+    decision_ids: list[str] = Field(default_factory=list, max_length=40,
+        description="Après conflit, operation_id des seuls conflits traités par cette question.")
     options: list[Choice] = Field(default_factory=list, max_length=4)
     fields: list[QuestionField] = Field(default_factory=list, max_length=6)
 
@@ -91,8 +95,8 @@ def validate_form_answer(question, value):
             elif kind == 'time_range':
                 if not (isinstance(item, dict) and set(item) == {'start', 'end'}):
                     raise ValueError()
-                time.fromisoformat(item['start'])
-                time.fromisoformat(item['end'])
+                if time.fromisoformat(item['start']) == time.fromisoformat(item['end']):
+                    raise ValueError()
             elif kind == 'number':
                 if not (type(item) in (int, float) and abs(item) < 1e12):
                     raise ValueError()
@@ -104,6 +108,9 @@ def validate_form_answer(question, value):
                 elif kind == 'date':
                     date.fromisoformat(item)
                 elif kind == 'datetime':
+                    from services.agent.tools.commun import has_explicit_time
+                    if not has_explicit_time(item):
+                        raise ValueError
                     datetime.fromisoformat(item)
         except (ValueError, TypeError, KeyError):
             raise InvalidAnswer(f"Vérifie le champ {field['label']}.") from None

@@ -71,12 +71,12 @@ class CancelScheduledBlockTests(TestCase):
             user=self.user, task=task, date=d or self.day,
             start_time=time.fromisoformat(s), end_time=time.fromisoformat(e))
 
-    def test_cancel_single_event_removes_block_and_orphan_task(self):
+    def test_cancel_legacy_event_preserves_task_without_provenance(self):
         sb = self._sched("Dentiste", "10:00", "11:00")
         r = harnais.appeler(self.tool, self.user, dict(date=self.day.isoformat()))
         self.assertTrue(r.success, r.message)
         self.assertFalse(ScheduledBlock.objects.filter(id=sb.id).exists())
-        self.assertFalse(Task.objects.filter(id=sb.task_id).exists())  # orphan cleaned
+        self.assertTrue(Task.objects.filter(id=sb.task_id).exists())
 
     def test_not_found(self):
         r = harnais.appeler(self.tool, self.user, dict(date=self.day.isoformat()))
@@ -102,10 +102,10 @@ class CancelScheduledBlockTests(TestCase):
 
     def test_overnight_tail_removed(self):
         task = Task.objects.create(user=self.user, title="Quart nuit")
-        ScheduledBlock.objects.create(user=self.user, task=task, date=self.day,
+        head = ScheduledBlock.objects.create(user=self.user, task=task, date=self.day,
                                       start_time=time(22, 0), end_time=time(23, 59))
         ScheduledBlock.objects.create(user=self.user, task=task, date=self.day + timedelta(days=1),
-                                      start_time=time(0, 0), end_time=time(6, 0))
+                                      start_time=time(0, 0), end_time=time(6, 0), continuation_of=head)
         r = harnais.appeler(self.tool, self.user, dict(date=self.day.isoformat()))
         self.assertTrue(r.success, r.message)
         self.assertEqual(ScheduledBlock.objects.filter(user=self.user).count(), 0)  # both pieces gone

@@ -10,6 +10,7 @@ from django.db import transaction
 from django.utils import timezone
 from pydantic import TypeAdapter
 from pydantic_ai.messages import ModelMessagesTypeAdapter
+from pydantic_ai.exceptions import ModelHTTPError, UsageLimitExceeded
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.durable_exec.dbos._model import DBOSStreamedResponse
@@ -38,6 +39,9 @@ def start_attempt(invocation_id, key, phase, provider, input_bound, max_output):
                 Budget.objects.filter(pk=reservation.budget_id).update(appels_non_mesures=F('appels_non_mesures') + 1)
             stale.status = 'unknown'
             stale.save(update_fields=['status'])
+    # Resuming a question starts a new invocation, not a new user request.
+    if AgentModelAttempt.objects.filter(invocation__run=invocation.run).count() >= 36:
+        raise UsageLimitExceeded('Limite de requêtes sur cette demande.')
     user = get_user_model().objects.get(pk=invocation.run.user_id)
     from core.ai_consent import has_ai_consent
     if not has_ai_consent(user):
@@ -62,7 +66,7 @@ def start_attempt(invocation_id, key, phase, provider, input_bound, max_output):
 
 
 @transaction.atomic
-def finish_attempt(attempt_id, trace, call, response, elapsed_ms):
+def finish_attempt(attempt_id, trace, call, response, elapsed_ms, rejected=False):
     try:
         with transaction.atomic():
             attempt = AgentModelAttempt.objects.select_for_update().get(pk=attempt_id)
@@ -71,9 +75,12 @@ def finish_attempt(attempt_id, trace, call, response, elapsed_ms):
             usage = response.usage if response is not None else None
             measured = ({'entree': usage.input_tokens, 'sortie': usage.output_tokens,
                          'total': usage.total_tokens, 'cache': usage.cache_read_tokens} if usage else {})
-            call.terminer(measured, response is not None)
+            if rejected:
+                call.terminer(rejet_avant_generation=True)
+            else:
+                call.terminer(measured, response is not None)
             attempt.usage = {**measured, 'usage_connu': bool(measured.get('total', 0) > 0)}
-            attempt.status = 'completed' if response is not None else 'unknown'
+            attempt.status = 'rejected' if rejected else ('completed' if response is not None else 'unknown')
             attempt.response = json.loads(ModelMessagesTypeAdapter.dump_json([response])) if response else []
             attempt.elapsed_ms, attempt.finished_at = elapsed_ms, timezone.now()
             attempt.save()
@@ -104,14 +111,20 @@ class AccountedModel(WrapperModel):
         settings['max_tokens'] = call.max_sortie
         settings.setdefault('timeout', 30)
         response, start = None, time.monotonic()
+        opened = rejected = False
         try:
             with anyio.fail_after(min(call.delai, 90)):
                 async with self.wrapped.request_stream(messages, settings, model_request_parameters, run_context) as stream:
+                    opened = True
                     yield stream
                     response = stream.get()
+        except ModelHTTPError as error:
+            # Only an explicit pre-stream rejection proves no generation started.
+            rejected = not opened and error.status_code in (400, 401, 402, 403, 404, 422, 429)
+            raise
         finally:
             await sync_to_async(finish_attempt)(attempt.pk, trace, call, response,
-                                               int((time.monotonic() - start) * 1000))
+                                               int((time.monotonic() - start) * 1000), rejected)
 
     async def request(self, messages, model_settings, model_request_parameters):
         raise RuntimeError('Use agent.run with its event stream handler and run context.')

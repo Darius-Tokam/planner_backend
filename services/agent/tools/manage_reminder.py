@@ -1,5 +1,4 @@
 """Creer, reporter ou annuler un rappel autonome."""
-from datetime import datetime
 from typing import Literal
 
 from django.contrib.auth.models import User
@@ -8,6 +7,7 @@ from pydantic import BaseModel, Field
 
 from core.models import Reminder
 from .base import ToolResult
+from .commun import _parse_deadline, has_explicit_time
 
 NAME = 'manage_reminder'
 DESCRIPTION = (
@@ -29,12 +29,9 @@ PARAMETERS = Parametres.model_json_schema()
 
 
 def _date(value: str):
-    try:
-        dt = datetime.fromisoformat(value)
-    except (TypeError, ValueError):
-        raise ValueError('Indique une date et une heure valides.') from None
-    if timezone.is_naive(dt):
-        dt = timezone.make_aware(dt, timezone.get_default_timezone())
+    dt = _parse_deadline(value)
+    if not dt or not has_explicit_time(value):
+        raise ValueError("Il manque une date et une heure précises. Demande le champ manquant.")
     if dt <= timezone.now():
         raise ValueError('Le rappel doit être dans le futur.')
     return dt
@@ -71,21 +68,21 @@ def execute(user: User, **kwargs) -> ToolResult:
     if action == 'update':
         if not kwargs.get('due_at') and not kwargs.get('title'):
             return ToolResult(False, message='Aucun changement demandé.', public='Que veux-tu changer ?')
-        if reminder.due_at <= timezone.now() and not kwargs.get('due_at'):
-            return ToolResult(False, message='Échéance passée.',
-                              public='Choisis une nouvelle date et une heure pour reporter ce rappel.')
-        try:
-            if kwargs.get('due_at'):
+        if 'title' in kwargs:
+            title = (kwargs['title'] or '').strip()
+            if not title:
+                return ToolResult(False, cause='invalid_arguments', message='Titre du rappel vide.')
+            reminder.title = title
+        if 'due_at' in kwargs:
+            try:
                 reminder.due_at = _date(kwargs['due_at'])
-        except ValueError as error:
-            return ToolResult(False, message=str(error), public=str(error))
-        if kwargs.get('title'):
-            reminder.title = kwargs['title'].strip()
-        reminder.status = 'pending'
-        reminder.sent_at = None
-        reminder.delivered_count = 0
+            except (ValueError, TypeError):
+                return ToolResult(False, cause='invalid_date', message='Précise une date et une heure futures.')
+            reminder.status = 'pending'
+            reminder.sent_at = None
+            reminder.delivered_count = 0
         reminder.save()
         return ToolResult(True, data={'reminder': {'id': reminder.pk, 'title': reminder.title,
                           'due_at': reminder.due_at.isoformat(), 'status': reminder.status}},
-                          message=f"Rappel « {reminder.title} » reporté.", public='Rappel mis à jour.')
+                          message=f"Rappel « {reminder.title} » mis à jour.", public='Rappel mis à jour.')
     return ToolResult(False, message='Action inconnue.')

@@ -125,7 +125,7 @@ def execute(user: User, **kwargs) -> ToolResult:
             setattr(block, key, None)
         else:
             try:
-                setattr(block, key, dt_date.fromisoformat(raw[:10]))
+                setattr(block, key, dt_date.fromisoformat(raw))
             except ValueError:
                 libelle = {"start_date": "date de début", "end_date": "date de fin"}[key]
                 return ToolResult(success=False, data={}, message=f"{key} invalide: attendu YYYY-MM-DD.",

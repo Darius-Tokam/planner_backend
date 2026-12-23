@@ -33,12 +33,14 @@ class SchedulePlaceTest(TestCase):
         self.assertTrue(sb.locked)
         self.assertEqual(sb.task.title, 'Rdv dentiste')
 
-    def test_same_title_and_date_upserts(self):
-        for end in ('15:00', '14:45'):
-            self.client.post('/api/schedule/place/', {
-                'title': 'Rdv dentiste', 'date': '2026-09-03',
-                'start_time': '14:00', 'end_time': end,
-            }, format='json')
+    def test_explicit_reservation_update_keeps_id(self):
+        data = {'title': 'Rdv dentiste', 'date': '2026-09-03',
+                'start_time': '14:00', 'end_time': '15:00'}
+        first = self.client.post('/api/schedule/place/', data, format='json')
+        self.assertEqual(first.status_code, 200)
+        data.update(scheduled_block_id=first.data['data']['scheduled_block']['id'], end_time='14:45')
+        second = self.client.post('/api/schedule/place/', data, format='json')
+        self.assertEqual(second.status_code, 200)
         blocks = ScheduledBlock.objects.filter(user=self.user)
         self.assertEqual(blocks.count(), 1)
         self.assertEqual(blocks.first().end_time, time(14, 45))

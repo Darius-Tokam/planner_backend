@@ -33,6 +33,8 @@ def execute(user: User, **kwargs) -> ToolResult:
     # reponse fausse sans le signaler, et melanger les conventions entre
     # outils reintroduirait la confusion qu'on supprime.
     jours = commun.normaliser_jours(kwargs.get("day_of_week"))
+    if kwargs.get('day_of_week') is not None and not jours:
+        return ToolResult(False, cause='invalid_days', message="Jour de semaine invalide.")
     if jours:
         blocks = blocks.filter(day_of_week=jours[0])
 

@@ -2,7 +2,7 @@
 from django.db import transaction
 
 from core.models import AgentDelivery, AgentOperation
-from .store import emit
+from .store import emit, public_card
 
 
 def deliver(operation_id):
@@ -18,7 +18,7 @@ def deliver(operation_id):
             delivery.save()
             operation.result = result
             operation.save(update_fields=['result'])
-            emit(operation.run_id, 'tool_result', result, key=f'delivery:{operation_id}')
+            emit(operation.run_id, 'tool_result', public_card(result), key=f'delivery:{operation_id}')
             return result
         delivery.status = 'sending'
         delivery.save(update_fields=['status', 'updated_at'])
@@ -29,7 +29,8 @@ def deliver(operation_id):
         count = send_visible(user, payload.get('title') or 'Planner AI', payload['body'], url='/')
         result = {**operation.result, 'success': count > 0, 'issue': 'terminee' if count else 'echec',
                   'cause': '' if count else 'envoi_echoue', 'data': {'accepted_devices': count},
-                  'message': f'Notification acceptée pour {count} appareil(s). L’affichage dépend du système.',
+                  'message': (f'Notification acceptée pour {count} appareil(s). L’affichage dépend du système.'
+                              if count else 'Aucun appareil n’a accepté la notification.'),
                   'receipt': {'source': 'provider', 'statut': 'accepted' if count else 'failed'}}
         status = 'completed' if count else 'failed'
     except Exception:
@@ -39,5 +40,5 @@ def deliver(operation_id):
     with transaction.atomic():
         AgentDelivery.objects.filter(pk=operation_id).update(status=status, result=result)
         AgentOperation.objects.filter(pk=operation_id).update(result=result)
-        emit(operation.run_id, 'tool_result', result, key=f'delivery:{operation_id}')
+        emit(operation.run_id, 'tool_result', public_card(result), key=f'delivery:{operation_id}')
     return result

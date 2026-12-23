@@ -29,7 +29,7 @@ def execute(user: User, **kwargs) -> ToolResult:
 
     dow = target_date.weekday()
     block_type = kwargs.get("block_type")
-    matches = commun._resolve_day_blocks(user, target_date, block_type, kwargs.get("title"))
+    matches = commun._resolve_day_blocks(user, target_date, block_type, kwargs.get("title"), kwargs.get("block_id"))
 
     if not matches:
         kind = f" '{block_type}'" if block_type else ""
@@ -54,7 +54,7 @@ def execute(user: User, **kwargs) -> ToolResult:
     )
     return ToolResult(
         success=True,
-        data={"date": target_date.isoformat(), "title": block.title,
+        data={"date": target_date.isoformat(), "block_id": block.pk, "title": block.title,
               "block_type": block.block_type,
               # Le creneau libere: le code demande ce qui prend sa place
               # quand le message annoncait un remplacant.

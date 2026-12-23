@@ -50,6 +50,44 @@ class LoopTests(TransactionTestCase):
         self.assertIsInstance(result.output, DeferredToolRequests)
         self.assertFalse(Task.objects.filter(user=self.user).exists())
 
+    def test_question_defers_only_the_declared_resource(self):
+        async def stream(messages, info):
+            yield {
+                0: DeltaToolCall(name='create_task', tool_call_id='independent', json_args='{"title":"Révision"}'),
+                1: DeltaToolCall(name='ask_question_custom', tool_call_id='q',
+                    json_args='{"scope":"calendar","kind":"text","question":"Quand ?"}'),
+            }
+        result = async_to_sync(build_agent(FunctionModel(stream_function=stream)).run)('Deux actions', deps=self.deps())
+        self.assertIsInstance(result.output, DeferredToolRequests)
+        self.assertEqual(Task.objects.filter(user=self.user).count(), 1)
+
+    def test_same_response_cannot_book_an_unapproved_alternative(self):
+        from core.models import ScheduledBlock
+        day = (timezone.localdate() + timezone.timedelta(days=3)).isoformat()
+        async def stream(messages, info):
+            if not any(isinstance(p, ToolReturnPart) for m in messages for p in m.parts):
+                yield {i: DeltaToolCall(name='schedule_task_at', tool_call_id=f'slot{i}',
+                    json_args=json.dumps(dict(title='Appel', date=day, start_time=start, end_time=end)))
+                    for i,(start,end) in enumerate([('10:00','12:00'), ('11:00','12:00'), ('15:00','16:00')])}
+                return
+            replies = [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
+            self.assertEqual(replies[-1]['cause'], 'decision_pending')
+            yield {0: DeltaToolCall(name='ask_question_custom', tool_call_id='q',
+                json_args=json.dumps(dict(kind='text', question='Quand ?', decision_ids=[replies[1]['operation_id']])))}
+        result = async_to_sync(build_agent(FunctionModel(stream_function=stream)).run)('Réserve', deps=self.deps())
+        self.assertIsInstance(result.output, DeferredToolRequests)
+        self.assertEqual(ScheduledBlock.objects.filter(user=self.user).count(), 1)
+
+    def test_repeated_unproductive_calls_are_bounded(self):
+        from services.agent_runtime.decision import NoProgress
+        calls = []
+        async def stream(messages, info):
+            calls.append(len(calls))
+            yield {0: DeltaToolCall(name='list_tasks', tool_call_id=str(len(calls)), json_args='{"task_id":999999}')}
+        with self.assertRaises(NoProgress):
+            async_to_sync(build_agent(FunctionModel(stream_function=stream)).run)('Lis', deps=self.deps())
+        self.assertEqual(len(calls), 3)
+
     def test_budget_interruption_has_precise_reason_and_reset(self):
         from services.agent_runtime.workflow import interruption_error
         from services.agent_v2.budget_tour import BudgetEpuise

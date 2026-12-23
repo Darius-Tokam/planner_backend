@@ -254,7 +254,7 @@ class AppelFournisseur:
             'jetons_provisionnes': self.provision, 'jetons_factures': self.provision,
             'etapes': 1, 'succes': False, 'duree': 0})
 
-    def terminer(self, usage=None, succes=False):
+    def terminer(self, usage=None, succes=False, *, rejet_avant_generation=False):
         with self.verrou:
             if self.termine:
                 return
@@ -268,7 +268,10 @@ class AppelFournisseur:
             # Les SDK construisent aussi des compteurs zéro si le serveur n'en fournit pas.
             connu = total is not None and total > 0 and usage.get('usage_connu') is not False
             facture = total if connu else self.provision
-            if connu:
+            if rejet_avant_generation and not connu:
+                self.reservation.rapprocher(self.provision, 0)
+                facture = 0
+            elif connu:
                 try:
                     self.reservation.rapprocher(self.provision, total)
                 except Exception as exc:

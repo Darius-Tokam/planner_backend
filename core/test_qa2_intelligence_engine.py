@@ -65,7 +65,7 @@ class GenerateIdempotenceTests(TestCase):
 
 
 class ScheduleTaskAtIdempotenceTests(TestCase):
-    """N06/M05 contract: repeating or refining the same one-off event is an upsert."""
+    """An explicit reservation identity is stable across refinements and retries."""
 
     def setUp(self):
         self.user = User.objects.create_user("qa2_oneoff", password="pw")
@@ -79,7 +79,7 @@ class ScheduleTaskAtIdempotenceTests(TestCase):
             end_time="09:30",))
         self.assertTrue(first.success, first.message)
 
-        second = harnais.appeler(self.tool, self.user, dict(title="Lecture",
+        second = harnais.appeler(self.tool, self.user, dict(scheduled_block_id=first.data["scheduled_block"]["id"], title="Lecture",
             date=self.target_date.isoformat(),
             start_time="09:00",
             end_time="09:30",))
@@ -98,7 +98,7 @@ class ScheduleTaskAtIdempotenceTests(TestCase):
             end_time="09:30",))
         self.assertTrue(first.success, first.message)
 
-        refined = harnais.appeler(self.tool, self.user, dict(title="Lecture",
+        refined = harnais.appeler(self.tool, self.user, dict(scheduled_block_id=first.data["scheduled_block"]["id"], title="Lecture",
             date=self.target_date.isoformat(),
             start_time="09:00",
             end_time="09:45",))
@@ -147,20 +147,19 @@ class OvernightScheduleTaskAtTests(TestCase):
         self.assertFalse(res.success)  # le morceau 00:00-06:00 chevauche 05:00-08:00
         self.assertEqual(ScheduledBlock.objects.filter(user=self.user).count(), 0)
 
-    def test_invalid_task_type_is_coerced_not_rejected(self):
-        # Le LLM envoie souvent 'work' (invalide) pour un quart de nuit: on ne doit
-        # PAS rejeter toute la planification pour un champ optionnel.
-        res = harnais.appeler(self.tool, self.user, dict(title="Quart", date=MONDAY.isoformat(),
-            start_time="09:00", end_time="10:00", task_type="work"))
-
-        self.assertTrue(res.success, res.message)
+    def test_unknown_type_requires_correction_but_omission_uses_default(self):
+        args = dict(title="Quart", date=MONDAY.isoformat(), start_time="09:00", end_time="10:00")
+        res = harnais.appeler(self.tool, self.user, dict(args, task_type="work"))
+        self.assertFalse(res.success)
+        self.assertFalse(ScheduledBlock.objects.filter(user=self.user).exists())
+        self.assertTrue(harnais.appeler(self.tool, self.user, args).success)
         self.assertEqual(Task.objects.get(user=self.user, title="Quart").task_type, "shallow")
 
     def test_overnight_upsert_does_not_duplicate(self):
         first = harnais.appeler(self.tool, self.user, dict(title="Quart", date=MONDAY.isoformat(), start_time="22:00", end_time="06:00"))
         self.assertTrue(first.success)
 
-        second = harnais.appeler(self.tool, self.user, dict(title="Quart", date=MONDAY.isoformat(), start_time="22:00", end_time="05:00"))
+        second = harnais.appeler(self.tool, self.user, dict(scheduled_block_id=first.data["scheduled_block"]["id"], title="Quart", date=MONDAY.isoformat(), start_time="22:00", end_time="05:00"))
 
         self.assertTrue(second.success, second.message)
         self.assertEqual(ScheduledBlock.objects.filter(user=self.user).count(), 2)
@@ -188,7 +187,7 @@ class OvernightScheduleTaskAtTests(TestCase):
         self.assertTrue(first.success)
         self.assertEqual(ScheduledBlock.objects.filter(user=self.user).count(), 2)
 
-        second = harnais.appeler(self.tool, self.user, dict(title="Quart", date=MONDAY.isoformat(), start_time="22:00", end_time="23:00"))
+        second = harnais.appeler(self.tool, self.user, dict(scheduled_block_id=first.data["scheduled_block"]["id"], title="Quart", date=MONDAY.isoformat(), start_time="22:00", end_time="23:00"))
 
         self.assertTrue(second.success, second.message)
         blocks = list(ScheduledBlock.objects.filter(user=self.user))

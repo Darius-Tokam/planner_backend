@@ -40,6 +40,9 @@ def effective_day_entries(user, target_date) -> list[dict]:
     ).select_related("task"):
         entries.append({
             "id": sb.id,
+            "scheduled_block_id": sb.continuation_of_id or sb.pk,
+            "continuation": bool(sb.continuation_of_id),
+            "ends_at_midnight": sb.ends_at_midnight,
             "title": sb.task.title,
             "start_time": sb.start_time.strftime("%H:%M"),
             "end_time": sb.end_time.strftime("%H:%M"),

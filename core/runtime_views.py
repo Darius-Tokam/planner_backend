@@ -32,7 +32,17 @@ def usage_error(user):
 
 class RuntimeConfigView(APIView):
     def get(self, request):
-        return Response({'default_engine': admission.default_engine(request.user), 'supported': ['v2', 'v3']})
+        engine = admission.default_engine(request.user)
+        identifier = request.query_params.get('conversation_id')
+        if identifier is not None:
+            if not identifier.isdecimal() or len(identifier) > 18:
+                return Response({'error': 'Conversation invalide.'}, status=400)
+            engine = Conversation.objects.filter(user=request.user, pk=identifier, archivee=False).values_list(
+                'engine_version', flat=True).first()
+            if not engine:
+                return Response({'error': 'Conversation introuvable.'}, status=404)
+        return Response({'default_engine': engine, 'supported': ['v2', 'v3'],
+                         'conversation_id': int(identifier) if identifier is not None else None})
 
 
 class RuntimeRunListView(APIView):
@@ -93,12 +103,13 @@ class RuntimeRunView(APIView):
             run = AgentRun.objects.select_for_update().filter(pk=run_id, user=request.user).first()
             if run is None:
                 return Response({'error': 'Demande introuvable.'}, status=404)
-            if run.status not in ('completed', 'cancelled'):
+            if run.status in admission.ACTIVE:
                 run.status = 'cancelled'
-                run.save(update_fields=['status', 'updated_at'])
+                run.result = {'status': 'cancelled', 'message': 'Demande arrêtée. Les actions déjà vérifiées restent enregistrées.'}
+                run.save(update_fields=['status', 'result', 'updated_at'])
                 run.interactions.filter(status='pending').update(status='cancelled')
-                store.emit(run.pk, 'status', {'status': 'cancelled',
-                    'message': 'Demande arrêtée. Les actions déjà vérifiées restent enregistrées.'}, key='cancelled')
+                store.save_assistant(run)
+                store.emit(run.pk, 'status', run.result, key='cancelled')
         return Response(admission.snapshot(run))
 
 
@@ -118,20 +129,31 @@ class RuntimeAnswerView(APIView):
         return Response(admission.snapshot(run), status=202)
 
 
+def _event_batch(user_id, run_id, cursor):
+    # Keep the large conversation history out of the polling query.
+    close_old_connections()
+    run = (AgentRun.objects.only('status', 'conversation_id', 'next_seq', 'result')
+           .filter(pk=run_id, user_id=user_id).first())
+    if run is None:
+        return [], True
+    page = admission.snapshot(run, cursor)
+    finished = page['status'] not in ('queued', 'running') and not page['has_more']
+    return page['events'], finished
+
+
+def _sse(event):
+    return f"id: {event['seq']}\nevent: runtime\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+
 def event_stream(user_id, run_id, after, *, max_seconds=25):
     end = time.monotonic() + max_seconds
     cursor, last_heartbeat = after, time.monotonic()
     while time.monotonic() < end:
-        close_old_connections()
-        run = AgentRun.objects.filter(pk=run_id, user_id=user_id).first()
-        if run is None:
-            return
-        events = list(run.events.filter(seq__gt=cursor)[:100])
+        events, finished = _event_batch(user_id, run_id, cursor)
         for event in events:
-            cursor = event.seq
-            body = json.dumps({'seq': event.seq, 'type': event.kind, 'data': event.data}, ensure_ascii=False)
-            yield f'id: {cursor}\nevent: runtime\ndata: {body}\n\n'
-        if run.status not in ('queued', 'running') and cursor >= run.next_seq:
+            cursor = event['seq']
+            yield _sse(event)
+        if finished:
             return
         if not events:
             if time.monotonic() - last_heartbeat >= 5:
@@ -158,21 +180,18 @@ class RuntimeStreamView(APIView):
 
 async def async_event_stream(user_id, run_id, after, *, max_seconds=25):
     # An async iterator is essential under ASGI: Django buffers sync iterators.
-    end, cursor = time.monotonic() + max_seconds, after
-    def batch():
-        close_old_connections()
-        run = AgentRun.objects.filter(pk=run_id, user_id=user_id).first()
-        return admission.snapshot(run, cursor) if run else None
+    end = time.monotonic() + max_seconds
+    cursor, last_heartbeat = after, time.monotonic()
     while time.monotonic() < end:
-        state = await sync_to_async(batch)()
-        if state is None:
-            return
-        for event in state['events']:
+        events, finished = await sync_to_async(_event_batch)(user_id, run_id, cursor)
+        for event in events:
             cursor = event['seq']
-            yield f'id: {cursor}\nevent: runtime\ndata: {json.dumps(event, ensure_ascii=False)}\n\n'
-        if state['status'] not in ('queued', 'running') and not state['has_more']:
+            yield _sse(event)
+        if finished:
             return
-        if not state['events']:
-            yield ': heartbeat\n\n'
+        if not events:
+            if time.monotonic() - last_heartbeat >= 5:
+                yield ': heartbeat\n\n'
+                last_heartbeat = time.monotonic()
             await asyncio.sleep(.5)
     yield ': reconnect\n\n'

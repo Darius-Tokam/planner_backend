@@ -163,8 +163,11 @@ class RuntimeToolsTests(TestCase):
     @patch('services.notification_delivery.has_device', return_value=True)
     @patch('services.notification_delivery.send_visible', return_value=1)
     def test_external_delivery_replay_never_sends_twice(self, send, _):
-        first = execute_call(self.run.pk, 'push', 'send_notification', {'body': 'Test'})
-        second = execute_call(self.run.pk, 'push', 'send_notification', {'body': 'Test'})
+        pending = execute_call(self.run.pk, 'push', 'send_notification', {'body': 'Test', 'confirm': True})
+        send.assert_not_called()
+        store.answer(self.user, pending['interaction_id'], {'approved': True})
+        first = resume_interaction(pending['interaction_id'])
+        second = resume_interaction(pending['interaction_id'])
         self.assertEqual(first, second)
         self.assertEqual(first['receipt']['statut'], 'accepted')
         send.assert_called_once()
@@ -172,10 +175,12 @@ class RuntimeToolsTests(TestCase):
     @patch('services.notification_delivery.has_device', return_value=True)
     @patch('services.notification_delivery.send_visible')
     def test_unknown_delivery_never_retries(self, send, _):
-        from services.agent_runtime.tools import _execute_call_db
+        from services.agent_runtime.tools import _resume_interaction_db
         from core.models import AgentDelivery
-        pending = _execute_call_db(self.run.pk, 'push', 'send_notification', {'body': 'Test'})
+        ask = execute_call(self.run.pk, 'push', 'send_notification', {'body': 'Test'})
+        store.answer(self.user, ask['interaction_id'], {'approved': True})
+        pending = _resume_interaction_db(ask['interaction_id'])
         AgentDelivery.objects.filter(pk=pending['operation_id']).update(status='sending')
-        result = execute_call(self.run.pk, 'push', 'send_notification', {'body': 'Test'})
+        result = resume_interaction(ask['interaction_id'])
         self.assertEqual(result['cause'], 'delivery_unknown')
         send.assert_not_called()

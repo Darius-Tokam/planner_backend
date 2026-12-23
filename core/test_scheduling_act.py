@@ -126,8 +126,8 @@ class ScheduleTaskAtTests(TestCase):
         self.assertFalse(res.success)
 
     def test_reuses_existing_task_no_duplicate(self):
-        Task.objects.create(user=self.user, title="Lecture")
-        harnais.appeler(schedule_task_at, self.user, dict(title="Lecture", date=self.saturday.isoformat(),
+        task = Task.objects.create(user=self.user, title="Lecture")
+        harnais.appeler(schedule_task_at, self.user, dict(task_id=task.pk, title="Lecture", date=self.saturday.isoformat(),
             start_time="09:00", end_time="10:00",))
         self.assertEqual(Task.objects.filter(user=self.user, title="Lecture").count(), 1)
 

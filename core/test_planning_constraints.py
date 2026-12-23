@@ -77,6 +77,7 @@ class PlanningConstraintTests(TestCase):
                                             start_time='11:40', end_time='12:40')
         self.assertTrue(original.success)
         result = schedule_task_at.execute(self.user, title='Sortie', date=self.day.isoformat(),
+                                          scheduled_block_id=original.data['scheduled_block']['id'],
                                           start_time='11:40', end_time='13:00')
         self.assertFalse(result.success)
         block = ScheduledBlock.objects.get(pk=original.data['scheduled_block']['id'])
@@ -231,7 +232,7 @@ class PlanningConstraintTests(TestCase):
     def test_requested_task_travel_cannot_overlap_an_existing_activity(self):
         task = Task.objects.create(user=self.user, title='Visite',
             place=UserPlace.objects.create(user=self.user, name='Clinique', travel_minutes=30))
-        result = schedule_task_at.execute(self.user, title=task.title, date=self.day.isoformat(),
+        result = schedule_task_at.execute(self.user, title=task.title, task_id=task.pk, date=self.day.isoformat(),
             start_time='16:30', end_time='17:00')
         self.assertFalse(result.success)
         self.assertTrue(any(c['requested_kind'] == 'transport' and c['source']['title'] == 'Révision'
@@ -278,7 +279,7 @@ class PlanningConstraintTests(TestCase):
         day = self.day + timedelta(days=1)
         task = Task.objects.create(user=self.user, title='Nuit',
             place=UserPlace.objects.create(user=self.user, name='Usine', travel_minutes=30))
-        result = schedule_task_at.execute(self.user, title=task.title, date=day.isoformat(),
+        result = schedule_task_at.execute(self.user, title=task.title, task_id=task.pk, date=day.isoformat(),
                                           start_time='22:00', end_time='02:00')
         self.assertTrue(result.success, result.message)
         parts = fixed_constraints(self.user, day+timedelta(days=1))
@@ -321,6 +322,8 @@ class DecisionProtocolTests(SimpleTestCase):
         self.assertTrue(decision_pending(history))
         answered = ModelRequest(parts=[ToolReturnPart('ask_question_custom',
             {'success':True,'data':{'answer':{'text':'demain'}}}, 'question')])
+        self.assertTrue(decision_pending(history+[answered]))
+        answered.parts[0].content['data']['decision_ids'] = ['conflict']
         self.assertFalse(decision_pending(history+[answered]))
         self.assertFalse(decision_pending(history+[ModelRequest(parts=[UserPromptPart('Abandonne cette demande.')])]))
 

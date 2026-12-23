@@ -86,8 +86,12 @@ class SkipToolTests(TestCase):
         self.assertFalse(res.success)
 
     def test_skip_never_needs_block_id(self):
-        # The tool schema exposes no block_id: it must resolve server-side.
-        self.assertNotIn("block_id", skip_block_occurrence.PARAMETERS["properties"])
+        # An explicit id resolves duplicates, a unique match still works without it.
+        self.assertNotIn("block_id", skip_block_occurrence.PARAMETERS.get("required", []))
+        res = harnais.appeler(skip_block_occurrence, self.user, dict(
+            date=self.friday.isoformat(), block_id=self.work.pk))
+        self.assertTrue(res.success, res.message)
+        self.assertEqual(RecurringBlockException.objects.get().recurring_block_id, self.work.pk)
 
 
 class ScheduleExclusionTests(TestCase):

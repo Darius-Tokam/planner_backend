@@ -2513,6 +2513,9 @@ def _executer_appel(ctx: _Contexte, outil, kwargs: dict, choix: dict | None = No
                 raise TimeoutError('Tour expire avant execution')
             if nom in OUTILS_DE_MUTATION:
                 with transaction.atomic():
+                    if nom == "cancel_scheduled_block":
+                        # Identités liées à la puce confirmée et revérifiée par le serveur.
+                        valides['_approved_heads'] = ((choix or {}).get('cible') or {}).get('ids', [])
                     resultat = outil.execute(ctx.user, **valides)
                     # Un outil synchrone peut continuer apres annulation asyncio.
                     # Ses ecritures restent dans cette transaction et sont annulees.

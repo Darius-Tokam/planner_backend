@@ -31,8 +31,9 @@ def execute(user: User, **kwargs) -> ToolResult:
     # Nom ou numero, comme partout ailleurs depuis le correctif du
     # decalage +1: une convention par outil serait une invitation a se
     # tromper.
-    from .commun import normaliser_jours
-    jours = normaliser_jours(kwargs.get("day_of_week"))
+    jours = commun.normaliser_jours(kwargs.get("day_of_week"))
+    if kwargs.get('day_of_week') is not None and not jours:
+        return ToolResult(False, cause='invalid_days', message="Jour de semaine invalide.")
     try:
         start = date.fromisoformat(kwargs['start_date']) if kwargs.get('start_date') else timezone.localdate()
     except (TypeError, ValueError):

@@ -53,8 +53,8 @@ PARAMETERS = Parametres.model_json_schema()
 def execute(user: User, **kwargs) -> ToolResult:
     from services.document_processor import DocumentProcessor, DocumentResolutionError
     from services.agent_v2.importation import resume_import, message_import, message_precision
-    values = {key: value for key, value in kwargs.items()
-              if key not in ('document_id', 'source', 'index')}
+    values = {key: kwargs[key] for key in Parametres.model_fields
+              if key in kwargs and key not in ('document_id', 'source', 'index') and kwargs[key] is not None}
     try:
         # La résolution relit et matérialise uniquement des données :
         # aucun client fournisseur ni nouvel appel d'extraction.

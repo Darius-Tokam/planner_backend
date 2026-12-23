@@ -72,6 +72,9 @@ class RuntimeAPITests(TransactionTestCase):
         run.refresh_from_db()
         self.assertEqual(run.status, 'cancelled')
         self.assertFalse(run.operations.exists())
+        saved = self.conv.messages.get(role='assistant')
+        self.assertEqual(saved.metadata['status'], 'cancelled')
+        self.assertEqual(saved.metadata['runtime_error']['code'], 'question_expired')
         self.assertEqual(self.post().status_code, 202)
 
     def test_owner_scope_and_consent(self):
@@ -133,12 +136,23 @@ class RuntimeAPITests(TransactionTestCase):
         body = b''.join(response.streaming_content).decode()
         self.assertIn(f'id: {last.seq}', body)
         self.assertNotIn(f'id: {first.seq}\n', body)
+        from asgiref.sync import async_to_sync
+        from core.runtime_views import async_event_stream
+
+        async def replay():
+            return ''.join([chunk async for chunk in async_event_stream(run.user_id, run.pk, first.seq)])
+
+        self.assertEqual(async_to_sync(replay)(), body)
 
     def test_cancel_preserves_receipts_and_prevents_new_tool_effects(self):
         run = AgentRun.objects.get(pk=self.post().data['run_id'])
+        from services.agent_runtime.tools import execute_call
+        result = execute_call(run.pk, 'before', 'create_task', {'title': 'Déjà enregistrée'})
         response = self.client.delete(f'/api/chat/runs/{run.pk}/')
         self.assertEqual(response.data['status'], 'cancelled')
-        from services.agent_runtime.tools import execute_call
+        saved = self.conv.messages.get(role='assistant')
+        self.assertEqual(saved.content, response.data['result']['message'])
+        self.assertEqual(saved.metadata['runtime_receipts'][result['operation_id']]['receipt']['statut'], 'confirme')
         result = execute_call(run.pk, 'late', 'create_task', {'title': 'Too late'})
         self.assertEqual(result['cause'], 'run_cancelled')
 

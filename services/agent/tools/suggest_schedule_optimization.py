@@ -31,9 +31,6 @@ PARAMETERS = Parametres.model_json_schema()
 
 
 def execute(user: User, **kwargs) -> ToolResult:
-    focus = kwargs.get("focus", "general")
-    profile = user.profile
-
     blocks = RecurringBlock.objects.filter(user=user, active=True)
     pending_tasks = Task.objects.filter(user=user, completed=False)
 
@@ -61,57 +58,20 @@ def execute(user: User, **kwargs) -> ToolResult:
                 analysis['block_types'][kind] = analysis['block_types'].get(kind, 0) + 1
     analysis['days_with_blocks'] = sorted(analysis['days_with_blocks'])
 
-    # Check for missing sleep blocks
-    if "sleep" not in analysis["block_types"]:
-        suggestions.append({
-            "type": "missing_sleep",
-            "priority": "high",
-            "message": "Aucun bloc de sommeil n'est configuré. Ajoute tes heures de sommeil pour un planning plus réaliste.",
-        })
-
-    # Check for missing meal blocks
-    if "meal" not in analysis["block_types"]:
-        suggestions.append({
-            "type": "missing_meals",
-            "priority": "medium",
-            "message": "Aucun bloc de repas n'est configuré. Ajouter des pauses déjeuner/dîner aide à structurer la journée.",
-        })
-
-    # Check for days without blocks
-    empty_days = [DAY_NAMES[d] for d in range(7) if d not in analysis["days_with_blocks"]]
-    if empty_days and len(empty_days) < 7:
-        suggestions.append({
-            "type": "empty_days",
-            "priority": "low",
-            "message": f"Pas de blocs le {', '.join(empty_days)}. Tu veux ajouter des activités pour ces jours ?",
-        })
-
-    # Check for overloaded days (>10h)
-    overloaded = [d for d, h in analysis["daily_hours"].items() if h > 10]
-    if overloaded:
-        suggestions.append({
-            "type": "overloaded_days",
-            "priority": "high",
-            "message": f"Journée(s) chargée(s) (>10h): {', '.join(overloaded)}. Pense à ajouter des pauses.",
-        })
-
+    # Describe measured constraints. The model weighs them against the user's priorities.
     # Check for overdue tasks
     overdue = pending_tasks.filter(deadline__lt=timezone.now()).count()
     if overdue > 0:
         suggestions.append({
             "type": "overdue_tasks",
             "priority": "high",
-            "message": f"{overdue} tâche(s) en retard. Il faudrait les replanifier ou les compléter.",
+            "message": f"{overdue} tâche(s) en retard. ",
         })
 
-    # Check for unscheduled high-priority tasks
-    high_priority = pending_tasks.filter(priority__gte=7).count()
-    if high_priority > 0:
-        suggestions.append({
-            "type": "high_priority_tasks",
-            "priority": "medium",
-            "message": f"{high_priority} tâche(s) haute priorité en attente. Trouve-leur un créneau !",
-        })
+    # Return observed priorities without imposing a priority threshold.
+    from django.db.models import Count
+    by_priority = dict(pending_tasks.values('priority').annotate(count=Count('pk'))
+                       .values_list('priority', 'count'))
 
     # Contrat d'issue (audit 2026-10-13): les suggestions portent deja
     # des messages affichables, on les relaie tels quels.
@@ -120,7 +80,7 @@ def execute(user: User, **kwargs) -> ToolResult:
                            for s in suggestions if s.get("message"))
         public = f"Quelques pistes pour ton horaire :\n{lignes}"
     else:
-        public = "Ton horaire est bien équilibré, rien à signaler."
+        public = "Aucune tâche en retard dans les tâches consultées."
     return ToolResult(
         success=True,
         data={
@@ -130,6 +90,7 @@ def execute(user: User, **kwargs) -> ToolResult:
                 "hours_include_reserved_margins": True,
                 "total_blocks": analysis["total_blocks"],
                 "pending_tasks": analysis["pending_tasks"],
+                "tasks_by_priority": {str(k): v for k, v in by_priority.items()},
                 "block_types": analysis["block_types"],
                 "daily_hours": analysis["daily_hours"],
             },

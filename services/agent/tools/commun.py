@@ -155,6 +155,7 @@ class ParametresOccurrence(BaseModel):
     """
     model_config = ConfigDict(extra="ignore")
 
+    block_id: int | None = Field(None, ge=1, description="Identifiant de la série si les titres sont ambigus.")
     date: str = Field(
         description="Date de l'occurrence (YYYY-MM-DD). Déduis-la toi-même de la DATE du jour (ex: 'ce vendredi').",
     )
@@ -186,11 +187,27 @@ class ChampsLieu(BaseModel):
     )
 
 
-def _resolve_day_blocks(user, target_date, block_type=None, title=None):
+def page_values(query, key, args):
+    """Return a stable JSON page, including dates and times even on non-empty queries."""
+    offset, limit = args.get('offset', 0), args.get('limit', 30)
+    total = query.count()
+    items = [{k: v.isoformat() if hasattr(v, 'isoformat') else v for k, v in row.items()}
+             for row in query[offset:offset + limit]]
+    end = offset + len(items)
+    return {key: items, 'count': len(items), 'total': total, 'offset': offset,
+            'truncated': end < total, 'next_offset': end if end < total else None}
+
+
+def _resolve_day_blocks(user, target_date, block_type=None, title=None, block_id=None):
     """Blocs récurrents actifs dont le jour == weekday(target_date), filtrés."""
+    from django.db.models import Q
     qs = RecurringBlock.objects.filter(
-        user=user, active=True, day_of_week=target_date.weekday()
+        Q(start_date__isnull=True) | Q(start_date__lte=target_date),
+        Q(end_date__isnull=True) | Q(end_date__gte=target_date),
+        user=user, active=True, day_of_week=target_date.weekday(),
     )
+    if block_id is not None:
+        qs = qs.filter(pk=block_id)
     if block_type:
         qs = qs.filter(block_type=block_type)
     if title:
@@ -201,7 +218,7 @@ def _resolve_day_blocks(user, target_date, block_type=None, title=None):
 def _candidates_payload(blocks, dow):
     return [
         {
-            "title": b.title,
+            "id": b.pk, "title": b.title,
             "day_name": DAY_NAMES[dow],
             "start_time": b.start_time.strftime("%H:%M"),
             "end_time": b.end_time.strftime("%H:%M"),
@@ -214,6 +231,11 @@ def _candidates_payload(blocks, dow):
 # ---- taches (ex tasks.py) ----
 VALID_TASK_TYPES = {c[0] for c in Task.TASK_TYPE_CHOICES}
 TASK_TITLE_MAX_LENGTH = Task._meta.get_field("title").max_length
+
+
+def same_place(place, args):
+    requested = (args.get('place_name') or args.get('place_address') or '').strip()
+    return not requested or requested == place.name
 
 
 def _resolve_place(user, place_name=None, place_address=None, travel_minutes=None):
@@ -254,6 +276,19 @@ def _resolve_place(user, place_name=None, place_address=None, travel_minutes=Non
             place.latitude, place.longitude = coords
             place.save(update_fields=["latitude", "longitude"])
     return place
+
+
+def has_explicit_time(value):
+    if isinstance(value, datetime):
+        return True
+    if not isinstance(value, str):
+        return False
+    raw = value.strip()
+    try:
+        date.fromisoformat(raw)
+    except ValueError:
+        return len(raw) >= 13 and raw[10] in ('T', ' ') and _parse_deadline(raw) is not None
+    return False
 
 
 def _parse_deadline(value):

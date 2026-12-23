@@ -36,22 +36,25 @@ def admit(user, conversation_id, turn_id, message, fingerprint, files=(), docume
         context = {'message_received_at': now.isoformat(), 'date': now.date().isoformat(),
                    'timezone': timezone.get_current_timezone_name(), 'omitted_turns': omitted,
                    'name': user.first_name or user.username}
+        # Full messages are already passed through history. Keep only references for those turns.
+        kept = sum(part.get('part_kind') == 'user-prompt' for m in history for part in m.get('parts', []))
         context['recent_turns'] = [
             {'run_id': str(item.pk), 'request': item.prompt[:600],
              'answer_preview': str(item.result.get('message', ''))[:600],
              'instruction': 'Utilise read_turn pour relire les détails omis.'}
-            for item in conversation.agent_runs.filter(status='completed').order_by('-created_at')[:3]]
+            for item in conversation.agent_runs.filter(status='completed').order_by('-created_at')[kept:kept+3]]
         # Do not drop committed effects just because their final prose failed.
         # The full receipts remain accessible via read_tool_result references.
         from core.models import AgentOperation
-        from .policy import MUTATIONS
+        from .policy import EFFECTS
         interrupted = AgentOperation.objects.filter(run__conversation=conversation,
-            run__status__in=('interrupted', 'cancelled'), tool__in=MUTATIONS).select_related('run')
+            run__status__in=('interrupted', 'cancelled'), tool__in=EFFECTS).select_related('run')
         if latest:
             interrupted = interrupted.filter(run__created_at__gt=latest.created_at)
         context['interrupted_results'] = [
             {'operation_id': str(op.pk), 'tool': op.tool,
-             'receipt': op.result.get('receipt'), 'message': str(op.result.get('message', ''))[:400],
+              'receipt': {k: v for k, v in (op.result.get('receipt') or {}).items()
+                          if k in ('statut', 'source', 'summary')}, 'message': str(op.result.get('message', ''))[:400],
              'request': op.run.prompt[:400]} for op in interrupted.order_by('-created_at')[:8]]
         docs = [UploadedDocument.objects.create(user=user, file=file, file_name=file.name,
                 document_type=document_type) for file in files]
@@ -68,7 +71,8 @@ def admit(user, conversation_id, turn_id, message, fingerprint, files=(), docume
         msg.attachments.set(docs)
         ConversationMessage.objects.create(user=user, conversation=conversation, role='assistant', content='',
             metadata={'engine_version': 'v3', 'run_id': str(run.pk), 'conversation_id': conversation.pk, 'status': 'queued'})
-        if conversation.titre == 'Nouvelle conversation':
+        if (conversation.titre == Conversation._meta.get_field('titre').get_default()
+                and not conversation.messages.exclude(pk=msg.pk).filter(role='user').exists()):
             conversation.titre = prompt[:80]
         conversation.save(update_fields=['titre', 'updated_at'])
         store.emit(run.pk, 'accepted', {'run_id': str(run.pk), 'user_message_id': msg.pk}, key='accepted')
@@ -127,4 +131,5 @@ def expire_waiting():
                 'message': 'Cette question a expiré. Aucune action en attente n’a été exécutée. Tu peux faire une nouvelle demande.'}}
             run.save(update_fields=['status', 'result', 'updated_at'])
             run.interactions.filter(status='pending').update(status='expired')
+            store.save_assistant(run)
             store.emit(run.pk, 'status', run.result, key='expired')

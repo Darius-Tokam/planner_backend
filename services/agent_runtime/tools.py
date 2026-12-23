@@ -1,4 +1,5 @@
 import copy
+from uuid import UUID
 from datetime import timedelta
 
 from django.contrib.auth import get_user_model
@@ -13,6 +14,7 @@ from services.agent.tools.base import ToolResult
 from services.agent_v2.registre import Registre
 from services.agent_v2.reconciliation import reconcilier
 from . import policy, store
+from .decision import open_decisions
 from .questions import Question
 
 
@@ -27,15 +29,27 @@ def schema_for(name):
     schema.get('properties', {}).pop('confirm', None)
     if 'required' in schema:
         schema['required'] = [key for key in schema['required'] if key != 'confirm']
+    if name in policy.EFFECTS:
+        schema['properties']['depends_on'] = {
+            'type': 'array', 'items': {'type': 'string', 'format': 'uuid'}, 'maxItems': 40,
+            'description': 'operation_id des effets préalables exigés par la demande. Omets pour une action indépendante.',
+        }
     schema['additionalProperties'] = False
     return schema
 
 
 def arguments_for(name, arguments):
-    if not isinstance(arguments, dict) or any(key.startswith('_') for key in arguments):
+    if not isinstance(arguments, dict) or any(not isinstance(key, str) or key.startswith('_') for key in arguments):
         return None, failure('invalid_arguments', 'Paramètres privés ou invalides.')
     arguments = dict(arguments)
     arguments.pop('confirm', None)  # A model-supplied flag is never consent.
+    dependencies = arguments.pop('depends_on', []) if name in policy.EFFECTS else []
+    if not isinstance(dependencies, list) or len(dependencies) > 40:
+        return None, failure('invalid_arguments', 'Liste de dépendances invalide.')
+    try:
+        dependencies = sorted({str(UUID(str(key))) for key in dependencies})
+    except ValueError:
+        return None, failure('invalid_arguments', 'Utilise les operation_id des résultats précédents.')
     model = Question if name == 'ask_question_custom' else TOOL_MAP[name].Parametres
     unknown = arguments.keys() - model.model_fields.keys()
     if unknown:
@@ -48,6 +62,8 @@ def arguments_for(name, arguments):
         return None, failure('invalid_arguments', 'Corrige les champs invalides et rappelle l’outil.',
             {'fields': [{'path': list(e['loc']), 'type': e['type']} for e in error.errors()]})
     validated.pop('confirm', None)
+    if dependencies:
+        validated['depends_on'] = dependencies
     return validated, None
 
 
@@ -68,7 +84,16 @@ def defer(run, call_id, kind, question, prepared=None):
 
 def execute_call(run_id, call_id, name, arguments):
     result = _execute_call_db(run_id, call_id, name, arguments)
-    if name == 'send_notification' and result.get('cause') == 'delivery_pending':
+    if result.get('success') is False and 'operation_id' not in result:
+        # Keep a diagnosis without storing model arguments or user content.
+        store.emit(run_id, 'tool_rejected', {
+            'tool': name if name in TOOL_MAP else 'unknown', 'cause': result.get('cause'),
+        }, key='rejected:' + store.digest([call_id, name, result.get('cause')]))
+    return finish_delivery(result)
+
+
+def finish_delivery(result):
+    if result.get('tool') == 'send_notification' and result.get('cause') == 'delivery_pending':
         from .delivery import deliver
         return deliver(result['operation_id'])
     return result
@@ -91,57 +116,106 @@ def _execute_call_db(run_id, call_id, name, arguments):
         if name == 'optimize_week' and not args.get('start_date'):
             args['start_date'] = run.context.get('date') or timezone.localdate(run.created_at).isoformat()
         signature = store.digest({'tool': name, 'arguments': args})
+        existing = run.operations.filter(tool_call_id=call_id).first()
+        if existing:
+            if existing.arguments_hash != signature:
+                return failure('call_identity_conflict', 'Cet identifiant d’appel a déjà été utilisé.')
+            return existing.result
         interaction = run.interactions.filter(tool_call_id=call_id).first()
         if interaction:
             if interaction.prepared.get('signature') != signature:
                 return failure('call_identity_conflict', 'Cet identifiant appartient à une autre question ou action.')
             return waiting(interaction)
-        existing = run.operations.filter(tool_call_id=call_id).first()
-        if existing:
-            if existing.arguments_hash != store.digest({'tool': name, 'arguments': args}):
-                return failure('call_identity_conflict', 'Cet identifiant d’appel a déjà été utilisé.')
-            return existing.result
+        pending = open_decisions(run) if name in policy.EFFECTS or name == 'ask_question_custom' else {}
         if name == 'ask_question_custom':
+            refs = set(args.get('decision_ids', []))
+            scope = args.get('scope', 'all')
+            if not refs.issubset(pending) or any(scope not in ('all', pending[key]) for key in refs) or (not refs and any(
+                    args.get('scope', 'all') in ('all', scope) for scope in pending.values())):
+                return failure('invalid_decision', 'Rattache la question aux operation_id des conflits concernés.',
+                               {'open_decisions': pending})
             return defer(run, call_id, args['kind'], args,
                          {'tool': name, 'arguments': args, 'signature': signature})
+        if any(policy.touches(name, args, scope) for scope in pending.values()):
+            return failure('decision_pending', "Attends le choix sur cette action. Utilise ask_question_custom avec decision_ids.",
+                           {'open_decisions': pending})
+        if not policy.prerequisites_met(run, args.get('depends_on')):
+            return failure('dependency_unverified', 'Un effet préalable de cette demande n’est pas confirmé.')
+        effect_args = {k: v for k, v in args.items() if k != 'depends_on'}
+        if name in policy.EFFECTS:
+            # Changing a call id or an ordering constraint does not resolve unknown effects.
+            uncertain = run.operations.filter(tool=name, result__issue='effet_a_verifier')
+            for previous in uncertain.only('arguments', 'result'):
+                if {k: v for k, v in previous.arguments.items() if k != 'depends_on'} == effect_args:
+                    return previous.result
+        if name == 'send_notification':
+            from services.notification_delivery import has_device
+            if not (args.get('body') or '').strip():
+                return failure('invalid_arguments', 'Précise le contenu de la notification.')
+            if not has_device(run.user):
+                return store.commit_operation(run.pk, call_id, name, args, missing_device)
         try:
             targets = policy.snapshot(run.user, name, args)
+        except policy.UnresolvedTarget as exc:
+            return failure('ambiguous_target' if exc.candidates else 'target_not_found',
+                           "Vérifie la date et choisis une seule cible avant de demander confirmation.",
+                           {'candidates': exc.candidates})
         except ObjectDoesNotExist:
             return failure('target_not_found', 'La cible n’existe pas dans ce compte. Relis les éléments disponibles.')
-        signature = store.digest({'tool': name, 'arguments': args})
-        if policy.confirmation_required(name, args):
-            refused = run.interactions.filter(kind='confirmation', status='answered',
-                prepared__signature=signature, answer__approved=False).exists()
+        if any(row.get('skipped') and not row.get('reporte_au_lendemain')
+               for day in targets.get('plan', []) for row in day):
+            return failure('incomplete_plan', 'Le calcul laisse des éléments sans place. Relis la proposition avant de modifier le planning.')
+        if policy.confirmation_required(name, args, targets):
+            declined = run.interactions.filter(kind='confirmation', status='answered',
+                prepared__tool=name, answer__approved=False).values_list('question', flat=True)
+            refused = any(q.get('arguments') == effect_args for q in declined)
             if refused:
                 return failure('user_declined', 'L’utilisateur a refusé cette action. Continue les autres demandes indépendantes.')
             return defer(run, call_id, 'confirmation', {
-                'question': 'Confirmer cette action ?', 'tool': name, 'arguments': args,
+                'question': ('Envoyer maintenant cette notification à tes appareils abonnés ?'
+                             if name == 'send_notification' else
+                             'Modifier le trajet de ce lieu pour tous ces éléments ?'
+                             if targets.get('shared_place') else 'Confirmer cette action ?'),
+                'tool': name, 'arguments': effect_args,
                 'targets': targets['targets']}, {'tool': name, 'arguments': args,
                 'signature': signature, 'snapshot': targets})
         return perform(run, call_id, name, args)
 
 
-def perform(run, call_id, name, args, *, approved=False, targets=None):
+def missing_device():
+    return {**failure('aucun_appareil', 'Aucun appareil abonné. Rien n’a été envoyé.'),
+            'notification_activation_required': True}
+
+
+def perform(run, call_id, name, args, *, approved=False, targets=None, proposal=None):
     def effect():
         if name == 'send_notification':
             from core.models import AgentDelivery, AgentOperation
             from services.notification_delivery import has_device
+            if not approved:
+                return failure('approval_required', 'Confirme l’envoi avant de continuer.')
             if not has_device(run.user):
-                return {**failure('aucun_appareil', 'Aucun appareil abonné. Rien n’a été envoyé.'),
-                        'notification_activation_required': True}
+                return missing_device()
             operation = AgentOperation.objects.get(run=run, tool_call_id=call_id)
-            AgentDelivery.objects.create(operation=operation, payload=args)
+            AgentDelivery.objects.create(operation=operation, payload={k: args[k] for k in ('title', 'body') if k in args})
             return {'success': True, 'issue': 'effet_a_verifier', 'cause': 'delivery_pending',
                     'data': {}, 'message': 'Notification préparée; envoi non encore confirmé.'}
         # JSON is the durable wire format; domain tools expect typed dates/times.
-        typed = dict(args)
+        typed = {k: v for k, v in args.items() if k != 'depends_on'}
         if 'confirm' in TOOL_MAP[name].Parametres.model_fields:
             typed['confirm'] = approved
         values = TOOL_MAP[name].Parametres.model_validate(typed).model_dump(exclude_unset=True)
-        if approved:
-            values['confirm'] = True
+        if approved and name in ('cancel_scheduled_block', 'clear_all_blocks'):
             values['_target_ids'] = targets or {}
-        values['_operation_id'] = call_id
+        if proposal is not None:
+            values['_expected_entries'] = proposal['fingerprint']
+            if name == 'organize_day':
+                values['_arrangement'] = proposal['plan'][0]
+            else:
+                values['_arrangements'] = proposal['plan']
+        # Private execution context is never a document field or a change request.
+        if name == 'create_task':
+            values['_operation_id'] = call_id
         result = TOOL_MAP[name].execute(run.user, **values)
         if not isinstance(result, ToolResult):
             raise TypeError('Invalid tool result contract')
@@ -151,7 +225,30 @@ def perform(run, call_id, name, args, *, approved=False, targets=None):
             action = registry.ajouter(name, args, result, cle_operation=call_id)
             reconcilier(run.user, registry)
             payload['receipt'] = registry.par_id(action.id).recu
-            if result.success and payload['receipt']['statut'] not in ('confirme', 'sans_mutation'):
+            payload['refresh'] = policy.refresh_keys(name)
+            receipt = payload['receipt']
+            data = result.data or {}
+            if result.success:
+                if name in ('organize_day', 'optimize_week') and not data.get('applied'):
+                    receipt['statut'] = 'sans_mutation'
+                elif name == 'update_preferences' and not data.get('updated_fields'):
+                    receipt['statut'] = 'sans_mutation'
+                elif name == 'clear_all_blocks' and data.get('deleted_count') == 0:
+                    receipt['statut'] = 'sans_mutation'
+                if name == 'import_document':
+                    created = len(data.get('blocs', [])) + len(data.get('dates', []))
+                    skipped, pending = len(data.get('ignores', [])), data.get('en_attente', 0)
+                else:
+                    created, skipped, pending = len(data.get('created', [])), len(data.get('skipped', [])), 0
+                if receipt['statut'] == 'confirme' and (skipped or pending or name == 'import_document'):
+                    receipt['summary'] = {'created': created, 'skipped': skipped}
+                    if pending:
+                        receipt['summary']['pending'] = pending
+                    if skipped or pending:
+                        receipt['statut'] = 'partiel'
+                    elif not created:
+                        receipt['statut'] = 'sans_mutation'
+            if result.success and receipt['statut'] not in ('confirme', 'sans_mutation', 'partiel'):
                 payload['issue'] = 'effet_a_verifier'
                 payload['cause'] = 'receipt_unverified'
                 payload['message'] += '\nLa relecture ne confirme pas cet effet. Relis la cible avant toute autre écriture.'
@@ -175,6 +272,11 @@ def perform(run, call_id, name, args, *, approved=False, targets=None):
 
 
 def resume_interaction(interaction_id):
+    # Send only after the outbox and approved operation commit.
+    return finish_delivery(_resume_interaction_db(interaction_id))
+
+
+def _resume_interaction_db(interaction_id):
     found = AgentInteraction.objects.get(pk=interaction_id)
     with transaction.atomic():
         run = AgentRun.objects.select_for_update().select_related('user').get(pk=found.run_id)
@@ -186,7 +288,8 @@ def resume_interaction(interaction_id):
         if interaction.status != 'answered':
             return failure('answer_missing', 'Cette interaction attend une réponse valide.')
         if interaction.kind != 'confirmation':
-            return {'success': True, 'data': {'answer': interaction.answer},
+            return {'success': True, 'data': {'answer': interaction.answer,
+                                             'decision_ids': interaction.question.get('decision_ids', [])},
                     'message': 'Réponse de l’utilisateur à cette question précise.'}
         prepared = interaction.prepared
         # A committed receipt takes precedence over later target changes.
@@ -200,13 +303,20 @@ def resume_interaction(interaction_id):
         if interaction.expires_at <= timezone.now():
             return failure('confirmation_expired', 'Confirmation expirée. Prépare une nouvelle demande.')
         name, args = prepared['tool'], prepared['arguments']
+        if not policy.prerequisites_met(run, args.get('depends_on')):
+            return failure('dependency_unverified', 'Effet préalable non confirmé.')
+        pending = open_decisions(run)
+        if any(policy.touches(name, args, scope) for scope in pending.values()):
+            return failure('decision_pending', 'Résous le conflit avant de préparer cette action.',
+                           {'open_decisions': pending})
         try:
-            current = policy.snapshot(run.user, name, args)
-        except ObjectDoesNotExist:
+            current = policy.snapshot(run.user, name, args, prepared=prepared.get('snapshot'))
+        except (ObjectDoesNotExist, policy.UnresolvedTarget):
             return failure('target_changed', 'La cible a changé ou disparu. Relis-la avant de proposer une action.')
-        if current != prepared['snapshot']:
+        if current != prepared['snapshot'] or (name in policy.PLANS and 'plan' not in current):
             return failure('target_changed', 'La cible a changé depuis la confirmation. Aucune action exécutée.')
         targets = {}
         for target in current['targets']:
             targets.setdefault(target['model'], []).append(target['id'])
-        return perform(run, interaction.tool_call_id, name, args, approved=True, targets=targets)
+        return perform(run, interaction.tool_call_id, name, args, approved=True, targets=targets,
+                       proposal=current if name in policy.PLANS else None)

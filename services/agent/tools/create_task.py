@@ -59,23 +59,7 @@ PARAMETERS = Parametres.model_json_schema()
 
 
 def execute(user: User, **kwargs) -> ToolResult:
-    task_type = kwargs.get("task_type", "shallow")
     title = kwargs["title"]
-
-    # NB : le type et la longueur du titre sont valides par le harnais
-    # contre le schema (Literal / max_length) avant execute ; plus de
-    # validate_choice/validate_max_length ici.
-
-    # Idempotency: guard against the model re-creating a task it already
-    # mentioned earlier in the conversation. If an ACTIVE (non-completed)
-    # task with the same title already exists, return it instead of
-    # duplicating.
-    place = commun._resolve_place(
-        user,
-        place_name=kwargs.get("place_name"),
-        place_address=kwargs.get("place_address"),
-        travel_minutes=kwargs.get("travel_minutes"),
-    )
 
     deadline = commun._parse_deadline(kwargs.get('deadline'))
     if kwargs.get('deadline') and deadline is None:
@@ -83,13 +67,20 @@ def execute(user: User, **kwargs) -> ToolResult:
     alert_at = commun._parse_deadline(kwargs.get('alert_at'))
     if kwargs.get('alert_at') and alert_at is None:
         return ToolResult(False, message='Alerte invalide.', public='Précise l’heure de l’alerte.')
-    # Un jour seul n'autorise pas une alerte. Une heure explicite, oui.
-    has_hour = bool(kwargs.get('deadline') and ('T' in kwargs['deadline'] or ' ' in kwargs['deadline']))
-    if alert_at is None and has_hour:
+    if kwargs.get('alert_at') and not commun.has_explicit_time(kwargs['alert_at']):
+        return ToolResult(False, message="Indique l’heure de l’alerte.")
+    if alert_at is None and commun.has_explicit_time(kwargs.get('deadline')):
         alert_at = deadline
     if alert_at and (not deadline or alert_at > deadline):
         return ToolResult(False, message='Alerte après échéance.',
                           public="L’alerte doit arriver au plus tard à l’heure de la tâche.")
+    place = commun._resolve_place(
+        user,
+        place_name=kwargs.get("place_name"),
+        place_address=kwargs.get("place_address"),
+        travel_minutes=kwargs.get("travel_minutes"),
+    )
+
     existing_qs = Task.objects.filter(user=user, completed=False, title__iexact=title.strip())
     if deadline is not None:
         existing_qs = existing_qs.filter(deadline=deadline)

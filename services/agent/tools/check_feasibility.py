@@ -30,7 +30,7 @@ class Activite(BaseModel):
         description="Nom de l'activité.",
     )
     duration_minutes: int = Field(
-        description="Durée en minutes.",
+        ge=1, description="Durée en minutes.",
     )
 
 
@@ -56,17 +56,13 @@ def execute(user: User, **kwargs) -> ToolResult:
                           issue=ISSUE_ECHEC, cause="date_illisible",
                           public="Je n'ai pas pu vérifier ce créneau : la date était illisible.")
 
-    extra = []
-    for a in kwargs.get("activities") or []:
-        if not isinstance(a, dict):
-            continue
-        try:
-            dur = int(a.get("duration_minutes") or 0)
-        except (TypeError, ValueError):
-            dur = 0
-        if dur <= 0:
-            continue
-        extra.append({"title": a.get("title") or "Activité", "duration_minutes": dur})
+    extra = kwargs.get("activities") or []
+    invalid = [i for i, item in enumerate(extra)
+               if not isinstance(item, dict) or not str(item.get('title') or '').strip()
+               or type(item.get('duration_minutes')) is not int or item['duration_minutes'] <= 0]
+    if invalid:
+        return ToolResult(False, data={'invalid_indexes': invalid}, cause='activites_invalides',
+                          message="Corrige le titre ou la durée des activités indiquées avant le calcul.")
     if not extra:
         return ToolResult(success=False, data={}, message="Aucune activité valide à tester (titre + durée en minutes).",
                           issue=ISSUE_BESOIN_PRECISION, cause="activites_invalides",

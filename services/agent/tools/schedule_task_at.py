@@ -1,9 +1,10 @@
 """Outil schedule_task_at."""
 from datetime import datetime, time, timedelta
-from typing import Annotated, Literal
+from typing import Literal
 
 from django.contrib.auth.models import User
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from django.db import transaction
+from pydantic import BaseModel, ConfigDict, Field
 
 from core.models import ScheduledBlock, Task
 from services.scheduling.overlap import parse_time
@@ -12,23 +13,10 @@ from .commun import DAY_NAMES, _time_to_minutes, _reservation_conflict
 
 NAME = "schedule_task_at"
 DESCRIPTION = (
-    "Planifie un événement PONCTUEL daté à une heure précise (ex: 'atelier ce "
-    "dimanche 10h-12h', 'rdv mardi 14h-15h'). C'est l'outil pour un événement UNIQUE "
-    "sur une date donnée: il crée directement le créneau (verrouillé, la "
-    "replanification ne le bouge pas). N'utilise PAS create_block (qui crée une "
-    "habitude répétée CHAQUE semaine) pour un événement ponctuel. Un jour nommé "
-    "sans mot de récurrence (« repas mercredi 12h », sans « chaque » ni « tous les ») "
-    "est un événement unique: c'est cet outil, à la prochaine date de ce jour. Sans heure donnée: "
-    "pour une activité souple (lecture, étude, sport), choisis un créneau libre "
-    "(find_free_slots); pour un rendez-vous, un cours, un quart, une réunion ou une "
-    "leçon fixé par quelqu'un d'autre sans heure de début ou de fin, ou sans date, "
-    "n'appelle pas cet outil: demande-lui (present_form ou present_choices). Une heure "
-    "donnée par l'utilisateur ne se change jamais sans lui demander. Pour AJUSTER un événement déjà planifié (durée/heure: "
-    "'finalement 45 min'), ré-appelle schedule_task_at avec le même titre et la "
-    "même date: ça MET À JOUR l'événement (upsert), ce n'est pas un doublon. "
-    "Gère aussi un événement qui traverse minuit (ex: quart de nuit PONCTUEL "
-    "'ce lundi 22h-06h'). Pour un quart de nuit RÉCURRENT (chaque semaine), "
-    "utilise plutôt create_block."
+    "Réserve une activité unique, par exemple un rendez-vous sans mot de récurrence. Donne le titre, la date et les deux heures. "
+    "Fin avant début signifie passage de minuit. Pour modifier une réservation, indique "
+    "scheduled_block_id lu dans le planning. Pour planifier une tâche existante, donne task_id. "
+    "Sans identifiant, crée un événement distinct. Demande les données indispensables manquantes."
 )
 
 # Source de verite : les choix du modele. Le Literal ci-dessous est le
@@ -40,23 +28,11 @@ assert set(TypeTache.__args__) == VALID_TASK_TYPES, (
 )
 
 
-def _coercer_type_tache(v):
-    """Un type invalide (ex: le LLM envoie 'work') vaut 'shallow', pas un rejet.
-
-    Comportement historique de l'outil : la coercition silencieuse évite de
-    casser la boucle de l'agent pour une simple étiquette.
-    """
-    if v is None:
-        return None
-    return v if v in VALID_TASK_TYPES else "shallow"
-
-
-TypeTacheSouple = Annotated[TypeTache, BeforeValidator(_coercer_type_tache)]
-
-
 class Parametres(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
+    scheduled_block_id: int | None = Field(None, ge=1, description="ID du créneau à déplacer, lu dans le planning.")
+    task_id: int | None = Field(None, ge=1, description="ID de la tâche existante à planifier.")
     title: str = Field(
         description="Titre de l'événement (ex: 'Atelier').",
     )
@@ -69,9 +45,9 @@ class Parametres(BaseModel):
     end_time: str = Field(
         description="Heure de fin (HH:MM). Peut passer minuit pour un événement ponctuel qui traverse la nuit (ex: 22:00 -> 06:00).",
     )
-    task_type: TypeTacheSouple | None = Field(
+    task_type: TypeTache | None = Field(
         default=None,
-        description="Type (optionnel, défaut shallow). Une valeur inconnue vaut shallow.",
+        description="Type de tâche, par défaut shallow si omis.",
     )
     priority: int | None = Field(
         default=None, ge=1, le=10,
@@ -86,6 +62,7 @@ class Parametres(BaseModel):
 PARAMETERS = Parametres.model_json_schema()
 
 
+@transaction.atomic
 def execute(user: User, **kwargs) -> ToolResult:
     title = (kwargs.get("title") or "").strip()
     if not title:
@@ -118,11 +95,9 @@ def execute(user: User, **kwargs) -> ToolResult:
         return ToolResult(success=False, data={}, message="La durée doit être non nulle (fin différente du début).",
                           public="Je n'ai pas planifié l'événement : la fin doit être différente du début. Dis-moi l'heure de fin.")
 
-    # task_type est OPTIONNEL: un type invalide (ex: le LLM envoie 'work' pour
-    # un quart de nuit) ne doit PAS faire échouer toute la planification.
     task_type = kwargs.get("task_type") or "shallow"
     if task_type not in VALID_TASK_TYPES:
-        task_type = "shallow"
+        return ToolResult(False, cause='invalid_arguments', message="Type de tâche inconnu.")
 
     next_date = target_date + timedelta(days=1)
     # Un événement qui traverse minuit (ex: quart de nuit 22h-06h) est stocké
@@ -134,18 +109,26 @@ def execute(user: User, **kwargs) -> ToolResult:
     crosses_midnight = e < s and e > 0
     main_end_t = end_t if e > s else time(23, 59)
 
-    # Morceaux verrouillés du MÊME événement, à exclure des conflits / à
-    # réconcilier. La queue overnight commence TOUJOURS à 00:00: on la cible
-    # précisément pour ne pas toucher un autre événement du lendemain.
-    task = Task.objects.filter(user=user, completed=False, title__iexact=title).first()
-    existing_main = existing_tail = None
-    if task is not None:
-        existing_main = ScheduledBlock.objects.filter(
-            user=user, task=task, date=target_date, locked=True,
-        ).order_by("start_time", "id").first()
-        existing_tail = ScheduledBlock.objects.filter(
-            user=user, task=task, date=next_date, locked=True, start_time=time(0, 0),
-        ).order_by("id").first()
+    # Resolve by identity only. A continuation always belongs to its own head.
+    existing_main = existing_tail = task = None
+    if kwargs.get('scheduled_block_id'):
+        existing_main = ScheduledBlock.objects.select_for_update().filter(
+            user=user, task__user=user, pk=kwargs['scheduled_block_id'],
+            continuation_of__isnull=True, actually_completed=False, task__completed=False,
+        ).first()
+        if not existing_main:
+            return ToolResult(False, cause='target_not_found', message="Créneau absent ou terminé. Relis le planning.")
+        task = existing_main.task
+        existing_tail = ScheduledBlock.objects.select_for_update().filter(
+            user=user, task=task, continuation_of=existing_main).first()
+    if kwargs.get('task_id'):
+        if task and task.pk != kwargs['task_id']:
+            return ToolResult(False, cause='target_mismatch', message="La tâche et le créneau ne correspondent pas.")
+        task = Task.objects.select_for_update().filter(user=user, completed=False, pk=kwargs['task_id']).first()
+        if task is None:
+            return ToolResult(False, cause='target_not_found', message="Tâche absente ou terminée.")
+    if task and title.casefold() != task.title.strip().casefold():
+        return ToolResult(False, cause='target_mismatch', message="Le titre ne correspond pas à la cible. Relis le planning.")
 
     from services.commute import commute_parts
     source = dict(type='requested_task', id=getattr(task, 'pk', None), title=title,
@@ -156,14 +139,14 @@ def execute(user: User, **kwargs) -> ToolResult:
     if c is not None:
         return c
 
-    # Réutilise une tâche active du même titre (idempotence), sinon la crée.
+    owns_task = task is None
     if task is None:
         task = Task.objects.create(
             user=user,
             title=title,
             task_type=task_type,
-            priority=kwargs.get("priority", 5),
-            description=kwargs.get("description", ""),
+            priority=kwargs.get("priority") or 5,
+            description=kwargs.get("description") or "",
         )
 
     # Morceau principal (jour de départ): met à jour l'existant (garde l'id,
@@ -171,6 +154,12 @@ def execute(user: User, **kwargs) -> ToolResult:
     sb = existing_main
     if sb is not None:
         changed_fields = []
+        if sb.date != target_date:
+            sb.date = target_date
+            changed_fields.append('date')
+        if sb.ends_at_midnight != (e == 0):
+            sb.ends_at_midnight = (e == 0)
+            changed_fields.append('ends_at_midnight')
         if sb.start_time != start_t:
             sb.start_time = start_t
             changed_fields.append("start_time")
@@ -186,6 +175,7 @@ def execute(user: User, **kwargs) -> ToolResult:
         sb = ScheduledBlock.objects.create(
             user=user, task=task, date=target_date,
             start_time=start_t, end_time=main_end_t, locked=True,
+            owns_task=owns_task, ends_at_midnight=e == 0,
         )
 
     # Morceau du lendemain UNIQUEMENT si l'événement traverse minuit. Sinon on
@@ -194,13 +184,14 @@ def execute(user: User, **kwargs) -> ToolResult:
     # replan).
     if crosses_midnight:
         if existing_tail is not None:
-            if existing_tail.end_time != end_t:
+            if existing_tail.end_time != end_t or existing_tail.date != next_date:
+                existing_tail.date = next_date
                 existing_tail.end_time = end_t
-                existing_tail.save(update_fields=["end_time"])
+                existing_tail.save(update_fields=["end_time", "date"])
         else:
             ScheduledBlock.objects.create(
                 user=user, task=task, date=next_date,
-                start_time=time(0, 0), end_time=end_t, locked=True,
+                start_time=time(0, 0), end_time=end_t, locked=True, continuation_of=sb,
             )
     elif existing_tail is not None:
         existing_tail.delete()
@@ -209,7 +200,7 @@ def execute(user: User, **kwargs) -> ToolResult:
     return ToolResult(
         success=True,
         data={"scheduled_block": {
-            "id": sb.id,
+            "id": sb.id, "task_id": task.pk,
             "title": task.title,
             "date": target_date.isoformat(),
             "start_time": start_t.strftime("%H:%M"),

@@ -55,7 +55,7 @@ def execute(user: User, **kwargs) -> ToolResult:
 
     dow = target_date.weekday()
     block_type = kwargs.get("block_type")
-    matches = commun._resolve_day_blocks(user, target_date, block_type, kwargs.get("title"))
+    matches = commun._resolve_day_blocks(user, target_date, block_type, kwargs.get("title"), kwargs.get("block_id"))
     if not matches:
         kind = f" '{block_type}'" if block_type else ""
         return ToolResult(
@@ -112,6 +112,7 @@ def execute(user: User, **kwargs) -> ToolResult:
     donnees = dict(place.data or {})
     donnees["date"] = target_date.isoformat()
     donnees["remplace"] = {
+        "block_id": block.pk,
         "title": block.title,
         "block_type": block.block_type,
         "start_time": block.start_time.strftime("%H:%M"),

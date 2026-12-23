@@ -87,6 +87,8 @@ def _attendu(resultat, parametres, champs):
     """Les valeurs déclarées ET celles demandées, sans interprétation de prose."""
     attendu = {k: v for k, v in resultat.items() if k in champs}
     for k in champs:
+        if k in parametres and k in ('deadline', 'alert_at') and parametres[k] is None:
+            attendu[k] = None
         if k in parametres and parametres[k] is not None:
             valeur = parametres[k]
             if isinstance(valeur, str):
@@ -130,6 +132,8 @@ def _objets(user, action, modele, serialiser, entrees, champs, identifiant=None)
             parametres = {}
         attendu = _attendu(entree, parametres, champs)
         attendu["id"] = action.parametres.get(identifiant, entree["id"]) if identifiant else entree["id"]
+        if modele.__name__ == 'Task' and parametres.get('travel_minutes') is not None:
+            attendu['place'] = {**(attendu.get('place') or {}), 'travel_minutes': parametres['travel_minutes']}
         observe = serialiser(objet) if objet is not None else None
         preuves.append(_preuve(modele.__name__, cible, attendu, observe))
     return preuves
@@ -146,15 +150,19 @@ def _placement(user, action):
         parametres["title"] = parametres.get("replacement_title", donnees["title"])
     attendu = _attendu(donnees, parametres,
                       {"id", "date", "title", "start_time", "end_time", "overnight"})
+    if parametres.get('scheduled_block_id'):
+        attendu['id'] = parametres['scheduled_block_id']
+    if parametres.get('task_id'):
+        attendu['task_id'] = parametres['task_id']
     observe = None
     if sb is not None and sb.task is not None and sb.task.user_id == user.pk:
-        observe = {"id": sb.pk, "date": sb.date.isoformat(), "title": sb.task.title,
+        observe = {"id": sb.pk, "task_id": sb.task_id, "date": sb.date.isoformat(), "title": sb.task.title,
                    "start_time": sb.start_time.strftime("%H:%M"),
-                   "end_time": sb.end_time.strftime("%H:%M"), "overnight": False}
+                   "end_time": "00:00" if sb.ends_at_midnight else sb.end_time.strftime("%H:%M"), "overnight": False}
         if donnees.get("overnight"):
             # Une nuit est conservée en deux lignes. Les deux sont nécessaires.
             queue = ScheduledBlock.objects.filter(
-                user=user, task_id=sb.task_id, date=sb.date + timedelta(days=1),
+                user=user, task_id=sb.task_id, continuation_of=sb, date=sb.date + timedelta(days=1),
                 start_time="00:00", end_time=attendu["end_time"]).first()
             if queue is not None and sb.end_time.strftime("%H:%M") == "23:59":
                 observe["end_time"] = queue.end_time.strftime("%H:%M")
@@ -169,6 +177,9 @@ def _exception(user, action):
     jour = date.fromisoformat(donnees["date"])
     blocs = RecurringBlock.objects.filter(user=user, active=True, title=description["title"],
                                           day_of_week=jour.weekday())
+    for identifiant in (description.get("block_id"), action.parametres.get("block_id")):
+        if identifiant is not None:
+            blocs = blocs.filter(pk=identifiant)
     for cle in ("start_time", "end_time", "block_type"):
         if description.get(cle) is not None:
             blocs = blocs.filter(**{cle: description[cle]})
@@ -235,6 +246,16 @@ def _postconditions(user, action):
         item = d.get('reminder') or {}
         reminder = Reminder.objects.filter(user=user, pk=item.get('id')).first()
         attendu = {k: v for k, v in item.items() if k in ('id', 'title', 'due_at', 'status')}
+        if p.get('reminder_id'):
+            attendu['id'] = p['reminder_id']
+        if p.get('action') == 'cancel':
+            attendu['status'] = 'cancelled'
+        else:
+            from services.agent.tools.commun import _parse_deadline
+            if p.get('title'):
+                attendu['title'] = p['title'].strip()
+            if p.get('due_at'):
+                attendu['due_at'] = _parse_deadline(p['due_at']).isoformat()
         observe = ({'id': reminder.pk, 'title': reminder.title,
                     'due_at': reminder.due_at.isoformat(), 'status': reminder.status}
                    if reminder else None)
@@ -243,11 +264,50 @@ def _postconditions(user, action):
     if outil == 'manage_recurrence':
         item = d.get('series') or {}
         series = RecurrenceSeries.objects.filter(user=user, pk=item.get('id')).first()
-        attendu = {k: v for k, v in item.items() if k in ('id', 'title', 'kind', 'active')}
-        observe = ({'id': series.pk, 'title': series.title, 'kind': series.kind,
-                    'active': series.active} if series else None)
-        return [_preuve('RecurrenceSeries', {'id': item.get('id'), 'user_id': user.pk},
-                        attendu, observe)], False
+        if not series:
+            return [], False
+        def normalize(key, value):
+            if value is None:
+                return None
+            if key in ('due_time', 'alert_time'):
+                from datetime import time
+                return time.fromisoformat(str(value)).isoformat()
+            return value.isoformat() if hasattr(value, 'isoformat') else value
+
+        attendu = {'id': p.get('series_id') or item.get('id'), 'active': p['action'] != 'stop'}
+        for key in ('title', 'kind', 'start_date', 'end_date', 'frequency', 'interval', 'weekdays',
+                    'day_of_month', 'due_time', 'alert_time'):
+            if key in p or key in item:
+                attendu[key] = normalize(key, p.get(key, item.get(key)))
+        observe = {k: normalize(k, getattr(series, k)) for k in attendu}
+        proof = _preuve('RecurrenceSeries', {'id': series.pk, 'user_id': user.pk}, attendu, observe)
+        from services.reminder_series import occurs_on, wall_datetime
+        today = timezone.localdate()
+        end = today + timedelta(days=35)
+        model = Reminder if series.kind == 'reminder' else Task
+        entries = model.objects.filter(user=user, recurrence=series, occurrence_date__gte=today)
+        active = entries.filter(status='pending') if model is Reminder else entries.filter(completed=False)
+        if p['action'] == 'stop':
+            return [proof, _preuve(model.__name__, {'series_id': series.pk},
+                                  {'remaining': 0}, {'remaining': active.count()})], False
+        from datetime import time
+        actual = {x.occurrence_date: x for x in entries.filter(occurrence_date__lte=end)}
+        dates = (today + timedelta(days=i) for i in range((end - today).days + 1))
+        expected_dates = {day for day in dates if occurs_on(series, day)}
+        # Earlier completions and sent reminders must never be reopened.
+        valid = expected_dates.issubset(actual)
+        for day, obj in actual.items():
+            if (model is Reminder and obj.status != 'pending') or (model is Task and obj.completed):
+                continue
+            valid &= day in expected_dates and obj.title == series.title
+            if model is Reminder:
+                valid &= obj.due_at == wall_datetime(day, series.due_time)
+            else:
+                alert = series.alert_time or series.due_time
+                valid &= obj.deadline == wall_datetime(day, series.due_time or time(23, 59, 59))
+                valid &= obj.alert_at == (wall_datetime(day, alert) if alert else None)
+        return [proof, _preuve(model.__name__, {'series_id': series.pk},
+                              {'occurrences': True}, {'occurrences': valid})], False
     if outil == 'resolve_document_entry':
         from services.agent_v2.importation import resume_precision
         observed = resume_precision(user, p.get('document_id'), p.get('source'), p.get('index'))
@@ -259,6 +319,13 @@ def _postconditions(user, action):
         preuves = _objets(user, action, RecurringBlock, _block_to_dict, entrees,
                          {"title", "block_type", "day_of_week", "start_time", "end_time", "flexibility",
                           "location", "is_night_shift", "start_date", "end_date"}, "block_id")
+        if outil == 'create_block':
+            from services.agent.tools.commun import normaliser_jours
+            requested = sorted(normaliser_jours(p.get('days')))
+            accounted = sorted(x.get('day_of_week') for x in entrees)
+            accounted.extend(x['day'] for x in d.get('skipped', []) if 'day' in x)
+            if requested and requested != sorted(accounted):
+                return [], False
         return preuves, False
     if outil in ("create_task", "update_task", "complete_task"):
         preuves = _objets(user, action, Task, _task_to_dict, [d.get("task", {})],
@@ -308,8 +375,14 @@ def _postconditions(user, action):
             if date.fromisoformat(entree["date"]) not in (jour_cible, jour_cible + timedelta(days=1)):
                 return [], False
             cible = {"user_id": user.pk, **entree}
-            existe = ScheduledBlock.objects.filter(user=user, task__title=entree["title"], date=entree["date"],
-                                                   start_time=entree["start_time"], end_time=entree["end_time"]).exists()
+            if not entree.get('id'):
+                return [], False
+            existe = ScheduledBlock.objects.filter(user=user, pk=entree['id']).exists()
+            # Une annulation sans identifiant demande aussi l'absence du créneau décrit.
+            if not p.get('scheduled_block_id') and not existe:
+                existe = ScheduledBlock.objects.filter(user=user, date=entree['date'],
+                    task__title=entree['title'], start_time=entree['start_time'],
+                    end_time=entree['end_time']).exists()
             preuves.append(_preuve("ScheduledBlock", cible, {"existe": False}, {"existe": existe}))
         return preuves, False
     if outil == "update_preferences":

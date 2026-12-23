@@ -738,6 +738,14 @@ class Reminder(models.Model):
 class ScheduledBlock(models.Model):
     """Scheduled instance of a task."""
 
+    # Null on all legacy rows. A matching title or midnight is never proof of a link.
+    continuation_of = models.OneToOneField(
+        'self', null=True, blank=True, related_name='continuation', on_delete=models.SET_NULL,
+        editable=False,
+    )
+    owns_task = models.BooleanField(default=False, editable=False)
+    ends_at_midnight = models.BooleanField(default=False, editable=False)
+
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='scheduled_blocks')
     task = models.ForeignKey(Task, on_delete=models.CASCADE, related_name='scheduled_blocks')
     source_document = models.ForeignKey(

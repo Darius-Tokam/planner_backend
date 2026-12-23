@@ -2430,14 +2430,14 @@ class TaskViewSet(viewsets.ModelViewSet):
 
 class SchedulePlaceView(APIView):
     """Placer un événement PONCTUEL daté (équivalent REST de l'outil agent
-    schedule_task_at, même logique: upsert par (titre, date), overnight,
-    contrôles de conflits). Exposé pour le MCP et les intégrations — il
+    schedule_task_at, déplacement par identifiant, nuit et conflits).
+    Exposé pour le MCP et les intégrations, car il
     n'existait AUCUN moyen hors chat de poser une tâche à une date."""
 
     def post(self, request):
         from services.agent.tools import harnais, schedule_task_at
         allowed = ('title', 'date', 'start_time', 'end_time',
-                   'task_type', 'priority', 'description')
+                   'task_type', 'priority', 'description', 'scheduled_block_id', 'task_id')
         payload = {k: request.data.get(k) for k in allowed
                    if request.data.get(k) is not None}
         result = harnais.appeler(schedule_task_at, request.user, payload)

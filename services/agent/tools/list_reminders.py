@@ -1,10 +1,12 @@
 """Lire les rappels autonomes."""
 from django.contrib.auth.models import User
+from django.utils import timezone
 from django.db.models import Q
 from pydantic import BaseModel, Field
 
 from core.models import Reminder
 from .base import ToolResult
+from .commun import page_values
 
 NAME = 'list_reminders'
 DESCRIPTION = 'Liste les rappels vérifiés, y compris les manqués. Lis avant de reporter ou annuler une cible ambiguë.'
@@ -12,6 +14,8 @@ DESCRIPTION = 'Liste les rappels vérifiés, y compris les manqués. Lis avant d
 
 class Parametres(BaseModel):
     query: str | None = None
+    upcoming: bool = Field(default=False, description="Seulement les rappels à venir, du plus proche au plus lointain.")
+    offset: int = Field(default=0, ge=0)
     limit: int = Field(default=30, ge=1, le=100)
 
 
@@ -20,13 +24,11 @@ PARAMETERS = Parametres.model_json_schema()
 
 def execute(user: User, **kwargs) -> ToolResult:
     qs = Reminder.objects.filter(user=user).exclude(status='cancelled')
+    if kwargs.get('upcoming'):
+        qs = qs.filter(status='pending', due_at__gte=timezone.now())
     if kwargs.get('query'):
         qs = qs.filter(Q(title__icontains=kwargs['query']))
-    entries = list(qs.order_by('due_at')[:kwargs.get('limit', 30)].values(
-        'id', 'title', 'due_at', 'status', 'recurrence_id', 'occurrence_date'))
-    for entry in entries:
-        for key in ('due_at', 'occurrence_date'):
-            if entry[key] is not None:
-                entry[key] = entry[key].isoformat()
-    return ToolResult(True, data={'reminders': entries, 'count': len(entries)},
-                      message=f'{len(entries)} rappel(s) trouvé(s).')
+    entries = qs.order_by('due_at', 'pk').values(
+        'id', 'title', 'due_at', 'status', 'recurrence_id', 'occurrence_date')
+    page = page_values(entries, 'reminders', kwargs)
+    return ToolResult(True, data=page, message=f"{page['count']} rappel(s) sur {page['total']}.")

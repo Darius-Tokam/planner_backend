@@ -1,12 +1,13 @@
 import hashlib
 import json
 import logging
+from datetime import date, time
 from uuid import uuid4
 
 from django.db import transaction
 from django.utils import timezone
 
-from core.models import AgentEvent, AgentInteraction, AgentOperation, AgentRun
+from core.models import AgentEvent, AgentInteraction, AgentOperation, AgentRun, ConversationMessage
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,24 @@ def events(user, run_id, after=0):
     return run.events.filter(seq__gt=after)
 
 
+def _wire_date(value):
+    if isinstance(value, (date, time)):
+        return value.isoformat()
+    raise TypeError('Invalid tool result value')
+
+
+def public_card(result):
+    """Use the same small projection for live results, reconnects and persisted messages."""
+    card = {k: result[k] for k in ('operation_id', 'tool', 'success', 'cause', 'refresh',
+                                  'notification_activation_required') if k in result}
+    receipt = result.get('receipt') or {}
+    if receipt:
+        card['receipt'] = {k: receipt[k] for k in ('statut', 'source', 'summary') if k in receipt}
+    if (receipt or result.get('success') is False) and receipt.get('statut') not in ('confirme', 'sans_mutation'):
+        card['message'] = str(result.get('message', ''))[:1000]
+    return card
+
+
 def commit_operation(run_id, call_id, tool, arguments, execute):
     """No callback retry. The receipt commits atomically with Django effects."""
     signature = digest({'tool': tool, 'arguments': arguments})
@@ -53,20 +72,54 @@ def commit_operation(run_id, call_id, tool, arguments, execute):
             return existing.result
         operation = AgentOperation.objects.create(run=run, tool_call_id=call_id, tool=tool,
             arguments_hash=signature, arguments=arguments)
+        cause = 'tool_exception'
         try:
             with transaction.atomic():
                 result = execute()
                 # Reject non-serializable results inside the savepoint, before commit.
-                json.dumps(result)
+                cause = 'invalid_tool_result'
+                if not isinstance(result, dict):
+                    raise TypeError('Invalid tool result')
+                result = json.loads(json.dumps(result, default=_wire_date, allow_nan=False))
         except Exception as exc:
             logger.warning('runtime tool failed tool=%s error_type=%s', tool, type(exc).__name__)
-            result = {'success': False, 'data': {}, 'issue': 'echec', 'cause': 'tool_exception',
-                      'message': 'L’outil a échoué; ses écritures ont été annulées.'}
+            result = {'success': False, 'data': {}, 'issue': 'echec', 'cause': cause,
+                      'message': 'L’outil a échoué. Ses écritures ont été annulées.'}
         result = {**result, 'operation_id': str(operation.pk), 'tool_call_id': call_id, 'tool': tool}
         operation.result = result
         operation.save(update_fields=['result'])
-        emit(run.pk, 'tool_result', result, key=f'operation:{operation.pk}')
+        emit(run.pk, 'tool_result', public_card(result), key=f'operation:{operation.pk}')
         return result
+
+
+def history_metadata(run, error=None):
+    """Keep terminal cards with the message. Exclude raw tool data and private arguments."""
+    cards, activation = {}, False
+    for pk, result in run.operations.order_by('created_at').values_list('pk', 'result'):
+        activation |= bool(result.get('notification_activation_required'))
+        receipt = result.get('receipt') or {}
+        if not receipt and result.get('success') is not False:
+            continue
+        cards[str(pk)] = {**public_card(result), 'operation_id': str(pk)}
+    return {'runtime_receipts': cards, 'runtime_error': error, 'activation_notifications': activation}
+
+
+def save_assistant(run):
+    """Persist the public projection even when a turn ends outside the worker."""
+    status = run.status
+    text, error = run.result.get('message', ''), run.result.get('error')
+    metadata = {'engine_version': 'v3', 'run_id': str(run.pk), 'conversation_id': run.conversation_id, 'status': status}
+    if status in ('completed', 'interrupted', 'cancelled'):
+        metadata.update(history_metadata(run, error))
+    # One assistant message per run; resumption updates the same message.
+    message = ConversationMessage.objects.filter(conversation=run.conversation,
+        role='assistant', metadata__run_id=str(run.pk)).first()
+    if message is None:
+        ConversationMessage.objects.create(user=run.user, conversation=run.conversation,
+                                           role='assistant', content=text, metadata=metadata)
+    else:
+        message.content, message.metadata = text, metadata
+        message.save(update_fields=['content', 'metadata'])
 
 
 def validate_answer(interaction, value):

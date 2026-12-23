@@ -8,15 +8,15 @@ from asgiref.sync import sync_to_async
 from dbos import DBOS
 from pydantic_ai import Agent, DeferredToolRequests
 from pydantic_ai.exceptions import CallDeferred
-from pydantic_ai.messages import PartStartEvent, PartDeltaEvent, TextPart, TextPartDelta, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import PartStartEvent, PartDeltaEvent, TextPart, TextPartDelta, UserPromptPart, ToolReturnPart
 from pydantic_ai.tools import Tool
 
 from core.models import AgentOperation
-from .catalog import TOOL_MAP
+from .catalog import TOOL_MAP, description_for
 from . import policy, store
 from .prompts import SYSTEM
 from .tools import execute_call, schema_for, failure
-from .decision import DecisionModel, decision_pending
+from .decision import DecisionModel, decision_pending, waits_for_question
 
 CORE_TOOLS = frozenset({
     'list_tasks', 'create_task', 'update_task', 'complete_task', 'delete_task',
@@ -38,18 +38,27 @@ class Dependencies:
 
 
 def compact_result(result):
-    if result.get('data', {}).get('requires_user_decision'):
+    if isinstance(result.get('data'), dict) and result['data'].get('requires_user_decision'):
         result = {**result, 'requires_user_decision': True}
     if len(json.dumps(result, default=str)) <= 16000 or not result.get('operation_id'):
         return result
-    compact = {key: value for key, value in result.items() if key not in ('data', 'receipt', 'message')} | {
-        'message': str(result.get('message', ''))[:1000],
-        'data': {'truncated': True, 'result_ref': result['operation_id'],
-                 'available_fields': list(result.get('data', {}))[:100],
-                 'instruction': 'Lire les champs nécessaires via read_tool_result.'}}
-    return compact if len(json.dumps(compact, default=str)) <= 16000 else {
-        'operation_id': result['operation_id'], 'success': result.get('success'),
-        'data': {'truncated': True, 'result_ref': result['operation_id']}}
+    data = result.get('data') or {}
+    compact = {k: result[k] for k in ('operation_id', 'tool', 'success', 'cause', 'issue',
+               'requires_user_decision', 'notification_activation_required') if k in result}
+    if result.get('receipt'):
+        receipt = result['receipt']
+        compact['receipt'] = {k: receipt[k] for k in ('statut', 'source', 'summary') if k in receipt}
+        compact['receipt']['checks'] = len(receipt.get('postconditions', []))
+    compact['message'] = str(result.get('message', ''))[:1000]
+    compact['data'] = {'truncated': True, 'result_ref': result['operation_id'],
+                       'instruction': 'Relis les champs utiles via read_tool_result, section data ou receipt.'}
+    if isinstance(data, dict):
+        compact['data'].update({k: v for k, v in data.items() if k in ('total', 'count', 'offset', 'next_offset')
+                                and isinstance(v, int)})
+        names = list(data)[:100]
+        if len(json.dumps(names)) <= 6000:
+            compact['data']['available_fields'] = names
+    return compact
 
 
 def bounded_page(value, offset, limit, path=()):
@@ -88,7 +97,7 @@ def durable_tool(run_id, call_id, name, arguments):
     return execute_call(run_id, call_id, name, arguments)
 
 
-def _read_result(run_id, operation_id, path, offset, limit):
+def _read_result(run_id, operation_id, path, offset, limit, section='data'):
     # Scope to this conversation's owner; no arbitrary database object read.
     from core.models import AgentRun
     run = AgentRun.objects.get(pk=run_id)
@@ -100,7 +109,9 @@ def _read_result(run_id, operation_id, path, offset, limit):
                                                run__conversation_id=run.conversation_id).first()
     if operation is None:
         return failure('result_not_found', 'Résultat absent de cette conversation.')
-    value = operation.result.get('data', {})
+    if section not in ('data', 'receipt') or section not in operation.result:
+        return failure('invalid_path', 'Section absente du résultat.')
+    value = operation.result[section]
     try:
         for key in path:
             value = value[int(key)] if isinstance(value, list) else value[key]
@@ -165,20 +176,14 @@ async def stream_events(ctx, stream):
 
 def build_agent(model, *, durable=False):
     tools = []
-    for name, module in TOOL_MAP.items():
+    for name in TOOL_MAP:
         if name in policy.EXCLUDED:
             continue
 
         def make_tool(tool_name):
             async def invoke(ctx, **arguments):
-                # Tool-call order is not authorization. A clarification in this
-                # response postpones every mutation, including calls before it.
-                if tool_name in policy.MUTATIONS or tool_name == 'send_notification':
-                    if decision_pending(ctx.messages):
-                        return failure('decision_pending', 'Cette contrainte exige une décision humaine. Lis les disponibilités puis appelle ask_question_custom avant toute nouvelle modification.')
-                    if ctx.messages and any(isinstance(part, ToolCallPart) and part.tool_name == 'ask_question_custom'
-                                            for part in ctx.messages[-1].parts):
-                        return failure('clarification_pending', 'Attends la réponse à la question avant toute modification. Rappelle ensuite les outils nécessaires.')
+                if waits_for_question(ctx.messages, tool_name, arguments):
+                    return failure('clarification_pending', 'Attends la réponse à la question liée à cette action.')
                 fn = durable_tool if ctx.deps.durable else execute_call
                 result = await sync_to_async(fn)(ctx.deps.run_id, ctx.tool_call_id, tool_name, arguments)
                 if result.get('status') == 'waiting':
@@ -190,44 +195,17 @@ def build_agent(model, *, durable=False):
             # Rebuild discovery from the persisted protocol too: a DBOS replay
             # may return a cached load_tools result without executing its body.
             enabled = set(ctx.deps.enabled)
-            for message in ctx.messages:
+            for message in reversed(ctx.messages):
+                if any(isinstance(p, UserPromptPart) for p in message.parts):
+                    break
                 for part in message.parts:
                     if isinstance(part, ToolReturnPart) and part.tool_name == 'load_tools' and isinstance(part.content, dict):
                         enabled.update(part.content.get('available_next_request', []))
             return definition if definition.name in enabled else None
 
-        description = module.DESCRIPTION
-        for legacy_question in policy.EXCLUDED:
-            description = description.replace(legacy_question, 'ask_question_custom')
-        if name == 'delete_task':
-            description = ('Prépare la suppression définitive d’une tâche identifiée par list_tasks, avec ses créneaux. '
-                           'Appelle cet outil directement pour afficher la confirmation sécurisée; '
-                           'le serveur attend la décision humaine avant toute suppression. Pour cocher, utilise complete_task.')
-        elif name == 'clear_all_blocks':
-            description = ('Prépare l’archivage de tous les blocs récurrents si demandé explicitement. '
-                           'Appelle cet outil pour afficher la confirmation; le serveur attend la décision avant d’archiver.')
-        elif name == 'create_block':
-            description = ('Crée des créneaux hebdomadaires uniquement quand la répétition est demandée. '
-                           'Un jour ou une date unique utilise schedule_task_at. Nécessite titre, jours, début et fin. '
-                           'Ne déduis jamais la répétition du type d’activité. Une fin avant le début traverse minuit. '
-                           'Avec des heures explicites, appelle cet outil directement : il valide avant écriture et retourne les conflits.')
-        elif name == 'schedule_task_at':
-            description = ('Réserve un événement unique : titre, date, heure de début et de fin. '
-                           'Le nom générique donné par l’utilisateur suffit comme titre. '
-                           'Une fin avant le début traverse minuit. Une nouvelle invocation avec le même titre '
-                           'et la même date met à jour ce créneau. Les autres champs sont facultatifs. '
-                           'Avec des heures explicites, appelle cet outil directement : il valide avant écriture et retourne les conflits. '
-                           'Si une heure imposée manque, demande uniquement cette heure avec ask_question_custom.')
-        if name == 'ask_question_custom':
-            description = ('Suspend l’action pour obtenir une information indispensable, résoudre une ambiguïté ou choisir une solution après un conflit. '
-                           'Reprends toutes les valeurs déjà connues, même un titre générique. '
-                           'Un horaire explicite en conflit exige un nouveau choix, jamais un déplacement silencieux. '
-                           'Aucune question facultative ni reconfirmation d’une valeur explicite encore valide. '
-                           'text: libre; choice: 2 à 4 choix exhaustifs; form: seulement les champs indispensables manquants, '
-                           'ou radio avec allow_other. Une réponse '
-                           'reprend exactement cet appel. Les confirmations sont créées par l’outil métier.')
+        description = description_for(name)
         tool = Tool.from_schema(make_tool(name), name, description, schema_for(name), takes_ctx=True,
-                                sequential=name in policy.MUTATIONS or name == 'send_notification')
+                                sequential=name in policy.EFFECTS)
         tool.prepare = prepare
         tools.append(tool)
 
@@ -238,13 +216,13 @@ def build_agent(model, *, durable=False):
         ctx.deps.enabled.update(names)
         return {'available_next_request': names}
 
-    async def read_tool_result(ctx, operation_id: str, path: list[str] = [], offset: int = 0, limit: int = 20):
+    async def read_tool_result(ctx, operation_id: str, path: list[str] = [], offset: int = 0, limit: int = 20, section: str = 'data'):
         if not 0 <= offset or not 1 <= limit <= 4000 or len(path) > 8:
             return failure('invalid_page', 'Vérifie le chemin, le début et la taille de la portion.')
         fn = durable_read_result if ctx.deps.durable else _read_result
-        return await sync_to_async(fn)(ctx.deps.run_id, operation_id, path, offset, limit)
+        return await sync_to_async(fn)(ctx.deps.run_id, operation_id, path, offset, limit, section)
 
-    catalog = '\n'.join(f'{name}: {module.DESCRIPTION[:180]}' for name, module in TOOL_MAP.items()
+    catalog = '\n'.join(f'{name}: {description_for(name)[:180]}' for name in TOOL_MAP
                         if name not in CORE_TOOLS and name not in policy.EXCLUDED)
     async def read_turn(ctx, run_id: str, field: str = 'prompt', offset: int = 0, limit: int = 1000):
         fn = durable_read_turn if ctx.deps.durable else _read_turn

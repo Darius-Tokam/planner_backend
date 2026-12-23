@@ -87,8 +87,7 @@ def fixed_constraints(user, day, *, exclude_scheduled_id=None) -> list[Constrain
     scheduled = list(scheduled.select_related('task', 'task__place'))
     # schedule_task_at stores overnight events as two contiguous locked rows.
     # Do not invent an outward/return trip at the midnight seam.
-    heads = {(b.task_id, b.date) for b in scheduled if b.locked and b.end_time.strftime('%H:%M') == '23:59'}
-    tails = {(b.task_id, b.date) for b in scheduled if b.locked and b.start_time.strftime('%H:%M') == '00:00'}
+    heads = {b.continuation_of_id for b in scheduled if b.continuation_of_id}
     # Tomorrow's preparation may begin today; yesterday's return may end today.
     for shift in (-1, 0, 1):
         occurrence_date = day + timedelta(days=shift)
@@ -106,9 +105,9 @@ def fixed_constraints(user, day, *, exclude_scheduled_id=None) -> list[Constrain
             start, end = time_to_min(block.start_time), time_to_min(block.end_time)
             if end <= start:
                 end += 1440
-            is_tail = block.locked and start == 0 and (block.task_id, occurrence_date-timedelta(days=1)) in heads
-            is_head = block.locked and end == 1439 and (block.task_id, occurrence_date+timedelta(days=1)) in tails
-            parts = components(start, 1440 if is_head else end, source_for(block, occurrence_date, scheduled=True),
+            is_tail = block.continuation_of_id is not None
+            is_head = block.pk in heads
+            parts = components(start, 1440 if is_head or block.ends_at_midnight else end, source_for(block, occurrence_date, scheduled=True),
                 **commute_parts(block.task, profile, recurring=False))
             parts = [p for p in parts if not (is_tail and p.direction == 'before' or is_head and p.direction == 'after')]
             result.extend(on_day(parts, shift * 1440))

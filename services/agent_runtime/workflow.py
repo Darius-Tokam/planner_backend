@@ -12,11 +12,12 @@ from pydantic_ai.messages import ModelMessagesTypeAdapter
 from pydantic_ai.tools import DeferredToolResults
 from pydantic_ai.usage import UsageLimits
 
-from core.models import AgentInvocation, AgentRun, ConversationMessage
+from core.models import AgentInvocation, AgentRun
 from .engine import Dependencies, build_agent
 from .model import AccountedModel
 from . import store
 from .tools import resume_interaction
+from .decision import NoProgress
 
 logger = logging.getLogger(__name__)
 _agent = None
@@ -25,7 +26,17 @@ _agent = None
 def interruption_error(run_id, exc):
     cause = getattr(exc, 'motif', None) or type(exc).__name__
     error = {'code': cause, 'message': 'Le traitement s’est interrompu. Les résultats vérifiés restent disponibles.'}
-    if cause in ('quota_mesure', 'garde_cout'):
+    if isinstance(exc, NoProgress):
+        error.update(code='no_progress', tool=exc.args[0], cause=exc.args[1],
+                     message="Le même appel a échoué trois fois sans nouvelle information. J’ai arrêté les tentatives.")
+    elif cause == 'ModelHTTPError':
+        code = getattr(exc, 'status_code', None)
+        error.update(code='provider_rejected',
+                     message=('Le service IA de Planner n’a plus de crédit disponible. Les actions vérifiées restent enregistrées.'
+                              if code == 402 else 'Le fournisseur IA a refusé la demande. Les actions vérifiées restent enregistrées.'))
+    elif cause == 'UsageLimitExceeded':
+        error.update(message="La limite d’étapes est atteinte. Les actions vérifiées restent visibles.")
+    elif cause in ('quota_mesure', 'garde_cout'):
         from services.agent_v2.budget_tour import statut_usage
         from core.anonyme import est_anonyme
         user = AgentRun.objects.select_related('user').get(pk=run_id).user
@@ -75,7 +86,10 @@ def finish(invocation_id, messages, status, text='', error=None, pending_calls=N
         if invocation.status in ('completed', 'waiting', 'interrupted'):
             return run.result
         if run.status == 'cancelled':
-            status = 'cancelled'
+            invocation.status = 'cancelled'
+            invocation.save(update_fields=['status', 'updated_at'])
+            store.save_assistant(run)
+            return run.result
         invocation.status = status
         invocation.save(update_fields=['status', 'updated_at'])
         run.status, run.messages = status, messages
@@ -86,16 +100,7 @@ def finish(invocation_id, messages, status, text='', error=None, pending_calls=N
             result['error'] = error
         run.result = result
         run.save(update_fields=['status', 'messages', 'result', 'updated_at'])
-        metadata = {'engine_version': 'v3', 'run_id': str(run.pk), 'conversation_id': run.conversation_id, 'status': status}
-        # One assistant message per run; resumption updates the same message.
-        message = ConversationMessage.objects.filter(conversation=run.conversation,
-            role='assistant', metadata__run_id=str(run.pk)).first()
-        if message is None:
-            ConversationMessage.objects.create(user=run.user, conversation=run.conversation,
-                                               role='assistant', content=text, metadata=metadata)
-        else:
-            message.content, message.metadata = text, metadata
-            message.save(update_fields=['content', 'metadata'])
+        store.save_assistant(run)
         store.emit(run.pk, 'status', result, key=f'finished:{invocation_id}')
         if status == 'waiting':
             from .admission import queue_answered_run

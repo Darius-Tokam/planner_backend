@@ -34,9 +34,9 @@ class Parametres(commun.ChampsLieu):
     )
     deadline: str | None = Field(
         default=None,
-        description="Nouvelle échéance YYYY-MM-DD ou YYYY-MM-DDTHH:MM",
+        description="Échéance YYYY-MM-DD ou YYYY-MM-DDTHH:MM. Omettre pour garder, null pour retirer.",
     )
-    alert_at: str | None = Field(default=None, description='Nouvelle alerte YYYY-MM-DDTHH:MM')
+    alert_at: str | None = Field(default=None, description='Nouvelle alerte YYYY-MM-DDTHH:MM. null retire l’alerte.')
     description: str | None = Field(
         default=None,
     )
@@ -63,21 +63,28 @@ def execute(user: User, **kwargs) -> ToolResult:
     for field in ["title", "priority", "description", "task_type"]:
         if field in kwargs and kwargs[field] is not None:
             setattr(task, field, kwargs[field])
-    if kwargs.get("deadline") is not None:
+    if "deadline" in kwargs:
+        explicit_alert = task.alert_at is not None and task.alert_at != task.deadline
         task.deadline = commun._parse_deadline(kwargs["deadline"])
-        if task.deadline is None:
+        if kwargs["deadline"] is not None and task.deadline is None:
             return ToolResult(False, message='Échéance invalide.', public='Précise une date valide.')
-        if 'alert_at' not in kwargs:
-            task.alert_at = task.deadline if ('T' in kwargs['deadline'] or ' ' in kwargs['deadline']) else None
-    if kwargs.get('alert_at') is not None:
+        if 'alert_at' not in kwargs and (not explicit_alert or task.deadline is None):
+            task.alert_at = task.deadline if commun.has_explicit_time(kwargs['deadline']) else None
+    if 'alert_at' in kwargs:
         task.alert_at = commun._parse_deadline(kwargs['alert_at'])
-        if task.alert_at is None:
+        if kwargs['alert_at'] is not None and not commun.has_explicit_time(kwargs['alert_at']):
             return ToolResult(False, message='Alerte invalide.', public='Précise une heure valide.')
     if task.alert_at and (not task.deadline or task.alert_at > task.deadline):
         return ToolResult(False, message='Alerte après échéance.',
                           public="L’alerte doit arriver au plus tard à l’heure de la tâche.")
 
-    if kwargs.get("place_name") or kwargs.get("place_address"):
+    minutes = kwargs.get('travel_minutes')
+    if minutes is not None and task.place_id and commun.same_place(task.place, kwargs):
+        if task.place.user_id != user.pk:
+            return ToolResult(False, cause='target_not_found', message="Lieu introuvable.")
+        task.place.travel_minutes = minutes
+        task.place.save(update_fields=['travel_minutes'])
+    elif kwargs.get("place_name") or kwargs.get("place_address"):
         place = commun._resolve_place(
             user,
             place_name=kwargs.get("place_name"),
@@ -86,6 +93,8 @@ def execute(user: User, **kwargs) -> ToolResult:
         )
         if place is not None:
             task.place = place
+    elif minutes is not None:
+        return ToolResult(False, cause='missing_place', message="Précise le lieu auquel ce trajet s’applique.")
 
     task.save()
     return ToolResult(

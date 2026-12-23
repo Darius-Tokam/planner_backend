@@ -30,6 +30,9 @@ def execute(user: User, **kwargs) -> ToolResult:
         return ToolResult(success=False, data={}, message=f"Tâche #{task_id} introuvable.",
                           public="Je n'ai pas marqué la tâche comme terminée : je ne l'ai pas trouvée. Dis-moi laquelle.")
 
+    if task.completed:
+        return ToolResult(success=True, data={"task": commun._task_to_dict(task), "deja_presente": True},
+                          message="Cette tâche est déjà terminée.")
     if hasattr(task, "mark_completed"):
         task.mark_completed()
     else:

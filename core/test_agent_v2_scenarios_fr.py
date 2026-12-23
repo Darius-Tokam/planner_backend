@@ -380,16 +380,8 @@ class RemplacerCoursParExamenTests(HarnaisScenarios, TransactionTestCase):
         # Ici on verrouille au moins le message honnete de l'outil.
         self.assertFalse(RecurringBlockException.objects.exists())
 
-    def test_07_meme_nom_deplace_sans_dupliquer(self):
-        """Meme titre planifie deux fois : upsert, pas de doublon silencieux.
-
-        Echec reel : l'agent a soutenu que l'examen de 8 h « avait été
-        remplacé par celui de 13 h, car ils portaient le même nom », puis a
-        parle de « deux examens ». Le contrat de schedule_task_at (upsert
-        N06) : le second appel DEPLACE le bloc (memes heures finales),
-        ne cree aucun doublon. La prose doit donc dire « deplace », jamais
-        « deux examens ».
-        """
+    def test_07_le_titre_ne_fusionne_pas_deux_reservations(self):
+        """Two explicitly requested events can be namesakes."""
         registre, tools = self.outils("j'ai deux examens aujourd'hui")
         self.appeler(registre, tools, 'schedule_task_at', title='Examen', date='2026-09-29',
                      start_time='08:00', end_time='11:00')
@@ -398,10 +390,8 @@ class RemplacerCoursParExamenTests(HarnaisScenarios, TransactionTestCase):
         examens = list(ScheduledBlock.objects.filter(
             user=self.user, date=AUJOURDUI, task__title='Examen'
         ).order_by('start_time'))
-        # UN SEUL bloc, deplace sur les dernieres heures : pas de doublon.
-        self.assertEqual(len(examens), 1)
-        self.assertEqual((examens[0].start_time, examens[0].end_time),
-                         (time(13, 0), time(16, 0)))
+        self.assertEqual([(e.start_time, e.end_time) for e in examens],
+                         [(time(8, 0), time(11, 0)), (time(13, 0), time(16, 0))])
 
     def test_07b_deux_examens_noms_distincts_restent_distincts(self):
         """Deux examens aux noms distincts restent deux blocs distincts."""

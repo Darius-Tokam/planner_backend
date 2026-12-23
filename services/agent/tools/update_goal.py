@@ -67,7 +67,7 @@ def execute(user: User, **kwargs) -> ToolResult:
     # NB : le statut et la longueur du titre sont valides par le harnais
     # contre le schema (Literal, max_length) avant execute ; plus de
     # validate_choice/validate_max_length ici.
-    if kwargs.get("deadline") is not None:
+    if "deadline" in kwargs:
         deadline, derr = _parse_goal_deadline(kwargs["deadline"])
         if derr:
             return ToolResult(success=False, data={}, message=derr,
@@ -79,7 +79,7 @@ def execute(user: User, **kwargs) -> ToolResult:
             setattr(goal, field, kwargs[field])
 
     # Auto-complete if progress reaches 100
-    if goal.progress >= 100 and goal.status == "active":
+    if goal.progress >= 100 and goal.status == "active" and not kwargs.get('status'):
         goal.status = "completed"
 
     goal.save()

@@ -66,7 +66,12 @@ def execute(user: User, **kwargs) -> ToolResult:
     title = kwargs["title"]
     block_type = kwargs["block_type"]
     # Noms ou numeros: le modele se trompait sur samedi et dimanche.
-    days = commun.normaliser_jours(kwargs["days"])
+    raw_days = kwargs["days"]
+    invalid = [day for day in raw_days if not commun.normaliser_jours([day])]
+    if not raw_days or invalid:
+        return ToolResult(False, cause='invalid_days', data={'invalid': invalid},
+                          message="Corrige les jours invalides avant de créer la série.")
+    days = commun.normaliser_jours(raw_days)
     start_time = kwargs["start_time"]
     end_time = kwargs["end_time"]
     location = kwargs.get("location", "")
@@ -79,7 +84,7 @@ def execute(user: User, **kwargs) -> ToolResult:
         raw = str(kwargs.get(key) or "").strip()
         if raw:
             try:
-                bounds[key] = dt_date.fromisoformat(raw[:10])
+                bounds[key] = dt_date.fromisoformat(raw)
             except ValueError:
                 libelle = {"start_date": "date de début", "end_date": "date de fin"}[key]
                 return ToolResult(success=False, data={}, message=f"{key} invalide: attendu YYYY-MM-DD.",
@@ -133,15 +138,14 @@ def execute(user: User, **kwargs) -> ToolResult:
                     })
                     continue
 
-                # Anti-doublon EXACT, quelle que soit la flexibilité: un bloc
-                # souple (sommeil, repas...) échappe à find_recurring_conflicts
-                # (new_is_flexible -> []), donc rien n'empêchait de recréer un
-                # "Déjeuner"/"Sommeil"/cours identique. Cause des doublons vus
-                # quand le LLM "déplace"/"annule" en recréant sans supprimer.
-                # SANS block_type: un import classe « Entraînements » en
-                # course/other, l'agent en sport — même titre, même jour,
-                # mêmes heures = même bloc (vécu: paire dupliquée e2e).
-                if RecurringBlock.objects.filter(
+                # Only intersecting sessions can be duplicates.
+                from django.db.models import Q
+                periods = Q()
+                if bounds.get('start_date'):
+                    periods &= Q(end_date__isnull=True) | Q(end_date__gte=bounds['start_date'])
+                if bounds.get('end_date'):
+                    periods &= Q(start_date__isnull=True) | Q(start_date__lte=bounds['end_date'])
+                if RecurringBlock.objects.filter(periods,
                     user=user,
                     active=True,
                     day_of_week=day,
