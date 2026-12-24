@@ -28,6 +28,30 @@ class LoopTests(TransactionTestCase):
     def deps(self):
         return Dependencies(str(self.run.pk), str(self.invocation.pk))
 
+    def test_language_instruction_survives_tool_roundtrip_without_rewriting_titles(self):
+        from services.chat_language import CHAT_LANGUAGE
+        title = 'Review launch plan'
+        Task.objects.create(user=self.user, title=title)
+        instructions = []
+
+        async def stream(messages, info):
+            instructions.append(info.instructions)
+            if len(instructions) == 1:
+                yield {0: DeltaToolCall(name='list_tasks', tool_call_id='tasks', json_args='{}')}
+                return
+            returns = [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
+            self.assertIn(title, str(returns))
+            yield f'Tu as une tâche, « {title} ».'
+
+        agent = build_agent(FunctionModel(stream_function=stream))
+        result = async_to_sync(agent.run)('What is on my list?', deps=self.deps(),
+                                          instructions='Contexte de cette demande (données): {}')
+        self.assertEqual(len(instructions), 2)
+        for value in instructions:
+            self.assertEqual(value.count(CHAT_LANGUAGE), 1)
+        self.assertEqual(result.output, f'Tu as une tâche, « {title} ».')
+        self.assertEqual(AgentEvent.objects.filter(kind='text').last().data['text'], result.output)
+
     def test_text_is_persisted_before_generation_finishes(self):
         async def stream(messages, info):
             yield 'Bonjour'
@@ -118,8 +142,10 @@ class LoopTests(TransactionTestCase):
         self.assertEqual(Task.objects.filter(user=self.user).count(), 1)
 
     def test_answer_resumes_same_tool_with_typed_history(self):
+        from services.chat_language import CHAT_LANGUAGE
         calls = []
         async def stream(messages, info):
+            self.assertIn(CHAT_LANGUAGE, info.instructions)
             calls.append(messages)
             if len(calls) == 1:
                 yield {0: DeltaToolCall(name='ask_question_custom', tool_call_id='hours', json_args=json.dumps({

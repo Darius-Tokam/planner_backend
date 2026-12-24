@@ -142,6 +142,18 @@ class SalutationSansLectureTests(TransactionTestCase):
         self.assertIn('PROCHAINE occurrence', REGLES_AGIR)
         self.assertIn('jamais une date passee', REGLES_AGIR)
 
+    def test_language_instruction_shared_across_chat_paths(self):
+        from types import SimpleNamespace
+        from services.agent.context_builder import build_context
+        from services.agent.system_prompt import build_system_prompt
+        from services.agent_v2.prompts import prompt_agir, prompt_planification
+        from services.chat_language import CHAT_LANGUAGE
+        user = User.objects.create_user(username="langue-test")
+        decision = SimpleNamespace(objectif="Show tasks", consultation=True, autoriser_modifications=False)
+        for prompt in (prompt_agir(user), prompt_planification(user, decision),
+                       build_system_prompt(user, build_context(user))):
+            self.assertEqual(prompt.count(CHAT_LANGUAGE), 1)
+
     def test_aucune_regle_n_enumere_des_formules_de_politesse(self):
         """La garde contre la faute commise deux fois."""
         from services.agent_v2 import jugement, outils as outils_v2

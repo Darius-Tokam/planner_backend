@@ -53,6 +53,7 @@ from services.agent_v2.mesure import verifier_prose
 from services.agent_v2.modeles import modele_agir
 from services.agent_v2.outils import outils_pour, outils_pour_le_modele
 from services.agent_v2.prompts import prompt_agir, prompt_planification
+from services.chat_language import CHAT_LANGUAGE
 from services.agent_v2.reconciliation import detecter_ecarts, reconcilier
 from services.agent_v2.importation import inscrire_import
 from services.agent_v2.rendu import plage
@@ -1780,8 +1781,8 @@ class PlannerAgentV2:
             agent = Agent(
                 modele_agir(),
                 instructions=(
-                    "Tu es l'assistant Planner, chaleureux et direct, "
-                    "tutoiement, francais quebecois. Reponds en UNE phrase "
+                    f"Tu es l'assistant Planner, chaleureux et direct.\n{CHAT_LANGUAGE}\n"
+                    "Reponds en UNE phrase "
                     "breve a ce simple message social. Ne parle jamais de "
                     "planning, d'horaire ou de taches: l'utilisateur n'a "
                     "rien demande."
