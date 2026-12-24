@@ -272,9 +272,29 @@ APNS_AUTH_KEY = os.getenv('APNS_AUTH_KEY', '')
 APNS_BUNDLE_ID = os.getenv('APNS_BUNDLE_ID', 'com.tokamdarius.planner')
 
 # ============== LLM Configuration ==============
-# Default LLM provider: 'gemini' or 'claude'
-LLM_PROVIDER = os.getenv('LLM_PROVIDER', 'gemini').lower()
-OPENAI_API_KEY = os.getenv('OPENAI_API_KEY', '')
+# The desktop may point at a private key file instead of duplicating its contents.
+# Offline tests must never load a real OpenAI credential.
+def _openai_key():
+    if _EN_TEST:
+        return ''
+    key = os.getenv('OPENAI_API_KEY', '').strip()
+    filename = os.getenv('OPENAI_API_KEY_FILE')
+    if key or not filename:
+        return key
+    import re
+    from django.core.exceptions import ImproperlyConfigured
+    try:
+        content = Path(filename).expanduser().read_text(encoding='utf-8-sig')
+    except (OSError, UnicodeError):
+        raise ImproperlyConfigured('Cannot read OPENAI_API_KEY_FILE.') from None
+    keys = re.findall(r'sk-[A-Za-z0-9_-]{30,}', content)
+    if len(keys) != 1:
+        raise ImproperlyConfigured('Expected exactly one key in OPENAI_API_KEY_FILE.')
+    return keys[0]
+
+
+LLM_PROVIDER = 'gemini' if _EN_TEST else os.getenv('LLM_PROVIDER', 'gemini').lower()
+OPENAI_API_KEY = _openai_key()
 OPENAI_MODEL = os.getenv('OPENAI_MODEL', 'gpt-5.5')
 OPENAI_API_BASE = 'https://api.openai.com/v1'
 PLANNER_RUNTIME_MODEL = (OPENAI_MODEL if LLM_PROVIDER == 'openai'
@@ -290,7 +310,7 @@ ANTHROPIC_API_KEY = os.getenv('ANTHROPIC_API_KEY', '')
 # deepseek-v4-pro supports thinking mode together with tool calling. Reasoning
 # effort is 'high' by default; set DEEPSEEK_THINKING=false to run the faster
 # non-thinking path. The key is a BACKEND secret (never the frontend / VITE_).
-DEEPSEEK_API_KEY = os.getenv('DEEPSEEK_API_KEY', '')
+DEEPSEEK_API_KEY = '' if LLM_PROVIDER == 'openai' else os.getenv('DEEPSEEK_API_KEY', '')
 DEEPSEEK_MODEL = os.getenv('DEEPSEEK_MODEL', 'deepseek-v4-pro')
 DEEPSEEK_REASONING_EFFORT = os.getenv('DEEPSEEK_REASONING_EFFORT', 'high')
 DEEPSEEK_THINKING = os.getenv('DEEPSEEK_THINKING', 'true').lower() == 'true'

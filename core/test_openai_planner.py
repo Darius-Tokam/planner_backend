@@ -1,5 +1,9 @@
 """Regression checks for the OpenAI migration. No paid calls."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
+
+from django.core.exceptions import ImproperlyConfigured
 
 from asgiref.sync import async_to_sync
 from django.test import SimpleTestCase, override_settings
@@ -15,6 +19,20 @@ from services.llm.openai_chat import PlannerStream, PlannerChatModel
                    OPENAI_API_KEY='test-openai-only', DEEPSEEK_API_KEY='test-old-provider',
                    PLANNER_RUNTIME_MODEL='deepseek-flash', GEMINI_API_KEY='', ANTHROPIC_API_KEY='')
 class OpenAIPlannerTests(SimpleTestCase):
+    def test_local_file_is_ignored_in_tests_and_must_contain_one_key(self):
+        from planner import settings
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'key.txt'
+            fake = 'sk-' + 'x' * 40
+            path.write_text('key: ' + fake, encoding='utf-8')
+            with patch.dict('os.environ', OPENAI_API_KEY='', OPENAI_API_KEY_FILE=str(path)):
+                self.assertEqual(settings._openai_key(), '')
+                with patch.object(settings, '_EN_TEST', False):
+                    self.assertEqual(settings._openai_key(), fake)
+                    path.write_text(fake + '\n' + fake, encoding='utf-8')
+                    with self.assertRaises(ImproperlyConfigured):
+                        settings._openai_key()
+
     def test_both_engines_and_reader_target_openai_only(self):
         async def check():
             async with lecture._modele('gpt-5.5') as reader:
