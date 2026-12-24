@@ -1138,7 +1138,7 @@ Analyse ce texte et retourne le JSON structuré:"""
         """
         Send extracted text to LLM for structuring into JSON.
 
-        Tries Gemini (JSON strict mode) first, then DeepSeek. A provider that
+        Tries Gemini (JSON strict mode) first, then the configured text model. A provider that
         answers with malformed JSON does NOT count as a success: the other
         provider is tried before giving up. Returns the last raw response when
         both answered but neither produced valid JSON, so the caller can log
@@ -1180,37 +1180,34 @@ Analyse ce texte et retourne le JSON structuré:"""
                     logger.warning(
                         "Gemini a tronqué la réponse (finish_reason=%s)", fr_name)
             except Exception as e:
-                # Structurer du TEXTE n'exige pas la vision: DeepSeek (cle deja
-                # en prod) peut sauver le coup quand Gemini tombe. On ne laisse
-                # tomber qu'apres avoir essaye les deux.
-                logger.error("Gemini text structuring failed (%s); trying DeepSeek", type(e).__name__)
+                logger.error("Gemini text structuring failed (%s); trying text fallback", type(e).__name__)
                 raw = None
             if raw and not self._parse_response(raw).get('parse_error'):
                 return raw
             if raw:
                 last_raw = raw
-                logger.warning("Gemini a renvoyé un JSON invalide, essai DeepSeek")
+                logger.warning("Gemini a renvoyé un JSON invalide, essai du modèle de secours")
 
         fallback = self._structure_text_with_deepseek(prompt)
         if fallback:
             if not self._parse_response(fallback).get('parse_error'):
                 return fallback
             last_raw = fallback
-            logger.warning("DeepSeek a aussi renvoyé un JSON invalide")
+            logger.warning("Le modèle de secours a aussi renvoyé un JSON invalide")
         if last_raw is not None:
             return last_raw
         raise RuntimeError("No LLM available for text structuring")
 
     def _structure_text_with_deepseek(self, prompt: str) -> Optional[str]:
-        """Fallback texte-seulement via DeepSeek. Retourne None si indisponible
+        """Fallback texte-seulement via le fournisseur configuré. Retourne None si indisponible
         ou en echec (l'appelant decide de lever)."""
         try:
             from services.llm import get_provider
-            provider = get_provider('deepseek')
+            provider = get_provider('openai' if settings.LLM_PROVIDER == 'openai' else 'deepseek')
             if not provider.is_available():
-                logger.warning("DeepSeek fallback ignoré: provider indisponible (clé absente ?)")
+                logger.warning("LLM fallback ignoré: provider indisponible (clé absente ?)")
                 return None
-            with appel_fournisseur(phase='extraction', fournisseur='deepseek',
+            with appel_fournisseur(phase='extraction', fournisseur=provider.name,
                                    jetons_entree=borne_texte(prompt), max_sortie=4096) as appel:
                 provider.max_tokens = appel.max_sortie
                 client = provider._client.with_options(timeout=appel.delai, max_retries=0)
@@ -1225,14 +1222,14 @@ Analyse ce texte et retourne le JSON structuré:"""
                 response = provider._parse_response(raw)
                 if response.is_error or not (response.text or '').strip():
                     logger.warning(
-                        "DeepSeek fallback sans contenu exploitable "
+                        "LLM fallback sans contenu exploitable "
                         "(is_error=%s, texte_vide=%s)",
                         response.is_error, not (response.text or '').strip())
                     return None
-            logger.info("DeepSeek text structuring fallback succeeded")
+            logger.info("LLM text structuring fallback succeeded")
             return response.text
         except Exception as e:  # noqa: BLE001 - fallback must never crash the pipeline
-            logger.error('DeepSeek text structuring fallback failed (%s)', type(e).__name__)
+            logger.error('LLM text structuring fallback failed (%s)', type(e).__name__)
             return None
 
     def _process_pdf_vision(self, file_path: str, doc_type: str) -> Optional[str]:

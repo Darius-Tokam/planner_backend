@@ -67,6 +67,24 @@ async def fermer_modele(modele):
         logging.getLogger(__name__).warning('fermeture client modèle type=%s', type(exc).__name__)
 
 
+def modele_openai(timeout=DELAI_MODELE):
+    """GPT-5.5 Chat Completions requires effort none with function tools."""
+    from pydantic_ai.providers.openai import OpenAIProvider
+    from services.llm.openai_chat import PlannerChatModel
+    if not settings.OPENAI_API_KEY:
+        raise RuntimeError("OPENAI_API_KEY is required for the OpenAI provider.")
+    client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY, base_url=settings.OPENAI_API_BASE,
+                         timeout=timeout, max_retries=0)
+    return PlannerChatModel(settings.OPENAI_MODEL, provider=OpenAIProvider(openai_client=client),
+                           settings={"openai_reasoning_effort": "none", "openai_store": False})
+
+
+def modele_planner(*, runtime=False):
+    if settings.LLM_PROVIDER == "openai":
+        return modele_openai()
+    return _deepseek(settings.PLANNER_RUNTIME_MODEL if runtime else None)
+
+
 def _deepseek(model_name=None):
     cle = getattr(settings, "DEEPSEEK_API_KEY", "")
     if not cle:
@@ -116,7 +134,7 @@ def _claude():
 
 
 def _chaine():
-    vivants = [m for m in (_deepseek(), _gemini(), _claude()) if m is not None]
+    vivants = [m for m in (modele_planner(), _gemini(), _claude()) if m is not None]
     if not vivants:
         raise RuntimeError(
             "Aucun fournisseur configure: renseigner DEEPSEEK_API_KEY, "

@@ -183,6 +183,8 @@ NOM_OUTIL = "lecture"
 def reglages_lire(fournisseur: str, delai_s: float) -> dict:
     """ModelSettings de l'appel LIRE. Gemini: le delai DOIT passer ici (le delai du client httpx
     est ecrase par google-genai). DeepSeek: reflexion coupee (exigee par la sortie outil forcee)."""
+    if fournisseur.startswith("gpt-"):
+        return {"timeout": float(delai_s)}
     if fournisseur.startswith("gemini"):
         return {"google_thinking_config": {"thinking_budget": 0}, "timeout": float(delai_s)}
     if fournisseur.startswith("deepseek"):

@@ -245,11 +245,11 @@ class DeepSeekProvider(LLMProvider):
             openai_tools = self._convert_tools(tools)
             return self._create(openai_messages, openai_tools)
         except Exception as e:  # noqa: BLE001 - surface as an error response, don't crash the loop
-            logger.error(f"DeepSeek API error with history: {e}", exc_info=True)
+            logger.error("%s API error: %s", self.name, type(e).__name__)
             return LLMResponse(
                 text="Erreur lors de la communication avec l'IA.",
                 is_error=True,
-                error=str(e),
+                error=type(e).__name__,
             )
 
     def stream_with_history(
@@ -288,7 +288,11 @@ class DeepSeekProvider(LLMProvider):
             # battement immédiat (feedback UI instantané), puis throttle.
             last_yield = 0.0
 
+            usage = None
             for chunk in stream:
+                if getattr(chunk, "usage", None) is not None:
+                    usage = {"input_tokens": chunk.usage.prompt_tokens,
+                             "output_tokens": chunk.usage.completion_tokens}
                 if not getattr(chunk, "choices", None):
                     continue
                 choice = chunk.choices[0]
@@ -357,12 +361,13 @@ class DeepSeekProvider(LLMProvider):
                 raw_response=None,
                 raw_content=self._build_raw_content(text, reasoning, tool_calls_raw),
                 stop_reason=finish_reason,
+                usage=usage,
             )}
         except Exception as e:  # noqa: BLE001 - surface as an error final, never crash the SSE
-            logger.error(f"DeepSeek streaming error: {e}", exc_info=True)
+            logger.error("%s stream error: %s", self.name, type(e).__name__)
             yield {"type": "final", "response": LLMResponse(
                 text="Erreur lors de la communication avec l'IA.",
-                is_error=True, error=str(e))}
+                is_error=True, error=type(e).__name__)}
 
     def generate(
         self,

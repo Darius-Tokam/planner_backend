@@ -570,7 +570,8 @@ def _juger_llm(etat: dict, questions: dict) -> Optional[dict]:
             return await asyncio.wait_for(agent.run(
                 f"ETAT:\n{etat_texte}\n\nQUESTIONS:\n{_questions_texte(questions)}",
                 instructions=_PROMPT_REPLI, usage=usage,
-                model_settings={**REGLAGES_BOUCLE_SANS_RAISONNEMENT,
+                model_settings={**({} if settings.LLM_PROVIDER == "openai"
+                                   else REGLAGES_BOUCLE_SANS_RAISONNEMENT),
                                 "timeout": delai, "max_tokens": 1024},
                 usage_limits=UsageLimits(request_limit=1, total_tokens_limit=12000)),
                 timeout=delai)

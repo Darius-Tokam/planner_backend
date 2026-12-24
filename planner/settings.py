@@ -17,7 +17,6 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # keep their engine, including pending human interactions during a rollback.
 PLANNER_RUNTIME_DEFAULT = os.getenv('PLANNER_RUNTIME_DEFAULT', 'v2')
 PLANNER_V3_USER_IDS = os.getenv('PLANNER_V3_USER_IDS', '')
-PLANNER_RUNTIME_MODEL = os.getenv('PLANNER_RUNTIME_MODEL', 'deepseek-flash')
 
 DEBUG = os.getenv('DEBUG', 'False').lower() in ('true', '1', 'yes')
 
@@ -274,7 +273,12 @@ APNS_BUNDLE_ID = os.getenv('APNS_BUNDLE_ID', 'com.tokamdarius.planner')
 
 # ============== LLM Configuration ==============
 # Default LLM provider: 'gemini' or 'claude'
-LLM_PROVIDER = os.getenv('LLM_PROVIDER', 'gemini')
+LLM_PROVIDER = os.getenv('LLM_PROVIDER', 'gemini').lower()
+OPENAI_API_KEY = os.getenv('OPENAI_API_KEY', '')
+OPENAI_MODEL = os.getenv('OPENAI_MODEL', 'gpt-5.5')
+OPENAI_API_BASE = 'https://api.openai.com/v1'
+PLANNER_RUNTIME_MODEL = (OPENAI_MODEL if LLM_PROVIDER == 'openai'
+                         else os.getenv('PLANNER_RUNTIME_MODEL', 'deepseek-flash'))
 
 # Gemini API (Google)
 GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')
@@ -358,7 +362,8 @@ JUGEMENT_REPLI_LLM = '0' if _EN_TEST else os.getenv('JUGEMENT_REPLI_LLM', '1')
 # valeurs restent des chaines, lues par lecture.py: une valeur mal formee ne
 # doit pas empecher le demarrage.
 LIRE_OMBRE = os.getenv('LIRE_OMBRE', '0' if _EN_TEST else '1')
-LIRE_MODELES = os.getenv('LIRE_MODELES', 'deepseek-flash,gemini-2.5-flash')
+LIRE_MODELES = os.getenv('LIRE_MODELES', f'{OPENAI_MODEL},gemini-2.5-flash'
+                         if LLM_PROVIDER == 'openai' else 'deepseek-flash,gemini-2.5-flash')
 LIRE_ATTENTE_S = os.getenv('LIRE_ATTENTE_S', '1.5')
 # Les regles ou la lecture DECIDE (services/agent_v2/regles.py), une par nom.
 # "" garde le mode ombre seul; retirer un nom coupe sa regle sans deploiement.

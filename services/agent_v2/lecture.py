@@ -316,6 +316,14 @@ async def _modele(nom: str):
     en cache pour tout le processus, et un appel depuis la boucle d'un autre
     thread bloquait 30 s; un AsyncOpenAI jamais ferme levait « Event loop is
     closed » a la sortie du processus. Aucun client ne survit a sa lecture."""
+    if nom == settings.OPENAI_MODEL:
+        from .modeles import fermer_modele, modele_openai
+        model = modele_openai(timeout=delai(nom))
+        try:
+            yield model
+        finally:
+            await fermer_modele(model)
+        return
     if nom.startswith("deepseek"):
         cle = getattr(settings, "DEEPSEEK_API_KEY", "")
         if not cle:

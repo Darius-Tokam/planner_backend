@@ -52,9 +52,8 @@ def configure_agent(model=None):
     if _agent is not None:
         return _agent
     if model is None:
-        from django.conf import settings
-        from services.agent_v2.modeles import _deepseek
-        model = _deepseek(settings.PLANNER_RUNTIME_MODEL)
+        from services.agent_v2.modeles import modele_planner
+        model = modele_planner(runtime=True)
         if model is None:
             raise RuntimeError('DEEPSEEK_API_KEY is required for the v3 worker.')
     _agent = build_agent(AccountedModel(model), durable=True)
@@ -117,7 +116,8 @@ async def run_invocation(invocation_id):
     history = []
     settings = {'max_tokens': 2048}
     mode = os.getenv('PLANNER_REASONING', 'disabled')
-    if mode != 'default':
+    from django.conf import settings as config
+    if config.LLM_PROVIDER != 'openai' and mode != 'default':
         settings['extra_body'] = {'thinking': {'type': 'disabled' if mode == 'disabled' else 'enabled'}}
         if mode == 'low':
             settings['extra_body']['reasoning_effort'] = 'low'

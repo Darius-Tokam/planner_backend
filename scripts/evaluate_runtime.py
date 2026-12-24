@@ -25,7 +25,7 @@ parser.add_argument('--output', required=True)
 parser.add_argument('--ids', default='')
 parser.add_argument('--split', choices=['all', 'development', 'heldout'], default='development')
 parser.add_argument('--reasoning', choices=['disabled', 'low', 'default'], default='disabled')
-parser.add_argument('--model', default='deepseek-flash')
+parser.add_argument('--model')
 parser.add_argument('--concurrency', type=int, default=3)
 options = parser.parse_args()
 url = os.environ.get('DATABASE_URL', '')
@@ -35,10 +35,15 @@ if options.env_file:
     from dotenv import dotenv_values
     values = dotenv_values(options.env_file)
     # Import the required credential only. Do not import database/storage/provider fallbacks.
-    if values.get('DEEPSEEK_API_KEY'):
-        os.environ.setdefault('DEEPSEEK_API_KEY', values['DEEPSEEK_API_KEY'])
+    provider = os.environ.setdefault('LLM_PROVIDER', values.get('LLM_PROVIDER') or 'deepseek')
+    credential = 'OPENAI_API_KEY' if provider == 'openai' else 'DEEPSEEK_API_KEY'
+    if values.get(credential):
+        os.environ.setdefault(credential, values[credential])
+is_openai = os.getenv('LLM_PROVIDER', '').lower() == 'openai'
+if is_openai and options.reasoning != 'disabled':
+    parser.error('OpenAI tool calls require --reasoning disabled in this runtime.')
 if options.model:
-    os.environ['PLANNER_RUNTIME_MODEL'] = options.model
+    os.environ['OPENAI_MODEL' if is_openai else 'PLANNER_RUNTIME_MODEL'] = options.model
 os.environ['PLANNER_REASONING'] = options.reasoning
 os.environ.setdefault('DEBUG', 'True')
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'planner.settings')
@@ -58,8 +63,8 @@ from services.agent_runtime.store import digest
 
 logging.getLogger('httpx').setLevel(logging.WARNING)
 logging.getLogger('httpcore').setLevel(logging.WARNING)
-if not settings.DEEPSEEK_API_KEY:
-    raise SystemExit('DEEPSEEK_API_KEY missing; no live evaluation performed.')
+if not (settings.OPENAI_API_KEY if is_openai else settings.DEEPSEEK_API_KEY):
+    raise SystemExit('Missing provider key. No live evaluation performed.')
 batch = uuid4().hex[:12]
 cases = json.loads((ROOT / 'scripts/runtime_corpus.json').read_text(encoding='utf-8'))
 if options.split != 'all':
@@ -176,7 +181,7 @@ async def main():
     output = Path(options.output)
     def save():
         latencies = sorted(r['elapsed_s'] for r in results)
-        report = {'batch': batch, 'date': timezone.now().isoformat(), 'provider': 'DeepSeek',
+        report = {'batch': batch, 'date': timezone.now().isoformat(), 'provider': 'OpenAI' if is_openai else 'DeepSeek',
             'model': settings.PLANNER_RUNTIME_MODEL, 'reasoning': options.reasoning, 'concurrency': options.concurrency,
             'passed': sum(r['passed'] for r in results), 'count': len(results),
             'p50_s': statistics.median(latencies) if latencies else None,

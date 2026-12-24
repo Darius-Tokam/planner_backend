@@ -22,6 +22,7 @@ from .base import LLMProvider, LLMResponse, FunctionCall
 from .gemini import GeminiProvider
 from .claude import ClaudeProvider
 from .deepseek import DeepSeekProvider
+from .openai_chat import OpenAIProvider
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +31,7 @@ _PROVIDERS = {
     'gemini': GeminiProvider,
     'claude': ClaudeProvider,
     'deepseek': DeepSeekProvider,
+    'openai': OpenAIProvider,
 }
 
 DEFAULT_PROVIDER = 'gemini'
@@ -84,6 +86,10 @@ def get_provider(name: str | None = None, user=None) -> LLMProvider:
         resolved = DEFAULT_PROVIDER
 
     key = str(resolved).strip().lower()
+    if key == 'deepseek':
+        from django.conf import settings
+        if settings.LLM_PROVIDER == 'openai':
+            key = 'openai'
     provider_cls = _PROVIDERS.get(key)
     if provider_cls is None:
         logger.warning(
@@ -101,5 +107,6 @@ __all__ = [
     'GeminiProvider',
     'ClaudeProvider',
     'DeepSeekProvider',
+    'OpenAIProvider',
     'get_provider',
 ]
