@@ -144,6 +144,27 @@ class RuntimeAPITests(TransactionTestCase):
 
         self.assertEqual(async_to_sync(replay)(), body)
 
+    def test_live_stream_flushes_before_completion_and_avoids_empty_event_queries(self):
+        from asgiref.sync import async_to_sync, sync_to_async
+        from core.runtime_views import _event_batch, _poll_delay, async_event_stream
+        import time
+
+        run = AgentRun.objects.get(pk=self.post().data['run_id'])
+        with self.assertNumQueries(1):
+            self.assertEqual(_event_batch(run.user_id, run.pk, run.next_seq), ([], False))
+        self.assertLessEqual(_poll_delay(time.monotonic()), .1)
+        self.assertGreater(_poll_delay(time.monotonic() - 5), .1)
+
+        async def read():
+            stream = async_event_stream(run.user_id, run.pk, run.next_seq)
+            self.assertEqual(await anext(stream), ': connected\n\n')
+            for n, text in enumerate(['Première partie', 'Première partie et fin']):
+                await sync_to_async(emit)(run.pk, 'text', {'part_id': 'p', 'text': text}, key=f'live-{n}')
+                self.assertIn(text, await anext(stream))
+            await stream.aclose()
+
+        async_to_sync(read)()
+
     def test_cancel_preserves_receipts_and_prevents_new_tool_effects(self):
         run = AgentRun.objects.get(pk=self.post().data['run_id'])
         from services.agent_runtime.tools import execute_call

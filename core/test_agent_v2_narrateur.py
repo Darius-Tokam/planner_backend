@@ -294,6 +294,14 @@ class ComposerTests(SimpleTestCase):
         self.assertEqual(compo.prose, "Pense à souper avant.")
         self.assertEqual(compo.redites, 2)
 
+    def test_une_ligne_deja_affichee_ne_se_repete_pas(self):
+        registre = self._registre_lecture("list_tasks")
+        faits = "Dans ta liste :\n- Review the launch plan"
+        brut = ReponseDire(ouverture="Review the launch plan")
+        self.assertEqual(composer(brut, registre, faits, None).prose, "")
+        detail = "Review the launch plan reste prioritaire."
+        self.assertEqual(composer(ReponseDire(ouverture=detail), registre, faits, None).prose, detail)
+
     def test_un_conseil_qui_nomme_un_element_sans_son_heure_survit(self):
         brut = ReponseDire(
             ouverture="Pense à souper avant L'entreprise et ses systèmes.")

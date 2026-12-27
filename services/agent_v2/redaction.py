@@ -462,13 +462,16 @@ def composer(brut: ReponseDire | None, registre: Registre, faits: str,
         # un titre et une heure sans rien redire.
         lecture_pure = not any(a.succes and a.est_mutation for a in registre.actions)
 
+        # A short reply can be a verbatim list item. Keep every added detail.
+        lignes_affichees = {line.strip().removeprefix("- ").strip() for line in faits.splitlines()}
+
         def _garder(texte: str) -> tuple[str, int]:
             gardees: list[str] = []
             tombees = 0
             for phrase in _phrases(texte):
                 if _absence_contredite(phrase, titres):
                     continue
-                if lecture_pure and _redit_la_liste(phrase, titres):
+                if lecture_pure and (phrase in lignes_affichees or _redit_la_liste(phrase, titres)):
                     tombees += 1
                     continue
                 gardees.append(phrase)

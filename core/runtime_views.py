@@ -136,9 +136,18 @@ def _event_batch(user_id, run_id, cursor):
            .filter(pk=run_id, user_id=user_id).first())
     if run is None:
         return [], True
+    # next_seq and its event are committed together. Most polls need only the run.
+    # Terminal streams always replay the persisted events, even with an old counter.
+    if run.status in ('queued', 'running') and run.next_seq == cursor:
+        return [], False
     page = admission.snapshot(run, cursor)
     finished = page['status'] not in ('queued', 'running') and not page['has_more']
     return page['events'], finished
+
+
+def _poll_delay(idle_since):
+    # The worker publishes partial text about every 100 ms. Back off on long silences.
+    return .09 if time.monotonic() - idle_since < 2 else .25
 
 
 def _sse(event):
@@ -148,6 +157,8 @@ def _sse(event):
 def event_stream(user_id, run_id, after, *, max_seconds=25):
     end = time.monotonic() + max_seconds
     cursor, last_heartbeat = after, time.monotonic()
+    idle_since = last_heartbeat
+    yield ': connected\n\n'
     while time.monotonic() < end:
         events, finished = _event_batch(user_id, run_id, cursor)
         for event in events:
@@ -155,11 +166,13 @@ def event_stream(user_id, run_id, after, *, max_seconds=25):
             yield _sse(event)
         if finished:
             return
-        if not events:
+        if events:
+            idle_since = time.monotonic()
+        else:
             if time.monotonic() - last_heartbeat >= 5:
                 yield ': heartbeat\n\n'
                 last_heartbeat = time.monotonic()
-            time.sleep(.25)
+            time.sleep(_poll_delay(idle_since))
     yield ': reconnect\n\n'
 
 
@@ -182,6 +195,8 @@ async def async_event_stream(user_id, run_id, after, *, max_seconds=25):
     # An async iterator is essential under ASGI: Django buffers sync iterators.
     end = time.monotonic() + max_seconds
     cursor, last_heartbeat = after, time.monotonic()
+    idle_since = last_heartbeat
+    yield ': connected\n\n'
     while time.monotonic() < end:
         events, finished = await sync_to_async(_event_batch)(user_id, run_id, cursor)
         for event in events:
@@ -189,9 +204,11 @@ async def async_event_stream(user_id, run_id, after, *, max_seconds=25):
             yield _sse(event)
         if finished:
             return
-        if not events:
+        if events:
+            idle_since = time.monotonic()
+        else:
             if time.monotonic() - last_heartbeat >= 5:
                 yield ': heartbeat\n\n'
                 last_heartbeat = time.monotonic()
-            await asyncio.sleep(.5)
+            await asyncio.sleep(_poll_delay(idle_since))
     yield ': reconnect\n\n'
