@@ -2,6 +2,7 @@
 
 from pydantic import BaseModel, Field
 from core.models import UserPlace
+from services import routing
 from .base import ToolResult
 
 NAME = "search_places"
@@ -19,7 +20,7 @@ def execute(user, query="", **kwargs):
     needle = query.strip().casefold()
     places = []
     for p in UserPlace.objects.filter(user=user, confirmed=True).order_by("id"):
-        keys = [p.name, *p.aliases.split(",")]
+        keys = [p.name, p.address or "", *p.aliases.split(",")]
         if not needle or any(needle in v.casefold() for v in keys):
             places.append(
                 dict(
@@ -35,5 +36,8 @@ def execute(user, query="", **kwargs):
         data={"places": places, "count": len(places)},
         message="Lieux confirmés."
         if places
-        else "Aucun lieu correspondant. Propose ce lien pour ajouter le lieu : [Mes lieux](/profile#mes-lieux).",
+        else ("Aucun lieu enregistré correspondant. Tu peux proposer [Mes lieux](/profile#mes-lieux)."
+              if routing.enabled() else
+              "Aucun lieu enregistré correspondant. Recherche d’adresse désactivée. "
+              "Propose un horaire manuel, sans prétendre avoir calculé le trajet."),
     )

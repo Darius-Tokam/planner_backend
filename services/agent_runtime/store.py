@@ -56,6 +56,14 @@ def public_card(result):
     from .progress import outcome
     if item := outcome(result):
         card['step'] = item
+    if result.get('tool') == 'estimate_trip':
+        data = result.get('data') or {}
+        if data.get('attribution') or data.get('provider') == 'OSRM · OpenStreetMap':
+            card['osm'] = True
+        if result.get('success') and all(k in data for k in ('leave_at', 'arrive_at', 'minutes')):
+            # Exact route facts only. Never send coordinates, private place names or tool arguments.
+            card['trip'] = {k: data[k] for k in ('leave_at', 'arrive_at', 'minutes', 'metres',
+                            'mode', 'traffic', 'city_centres') if k in data}
     if result.get('tool') in MAIL_TOOLS and (result.get('data') or {}).get('mail_card'):
         card['mail_card'] = result['data']['mail_card']
     receipt = result.get('receipt') or {}
@@ -92,6 +100,9 @@ def commit_operation(run_id, call_id, tool, arguments, execute):
             result = {'success': False, 'data': {}, 'issue': 'echec', 'cause': cause,
                       'message': 'L’outil a échoué. Ses écritures ont été annulées.'}
         result = {**result, 'operation_id': str(operation.pk), 'tool_call_id': call_id, 'tool': tool}
+        from .capabilities import read_outcome
+        if outcome := read_outcome(tool, result):
+            result['outcome'] = outcome
         operation.result = result
         operation.save(update_fields=['result'])
         emit(run.pk, 'tool_result', public_card(result), key=f'operation:{operation.pk}')
@@ -108,7 +119,7 @@ def history_metadata(run, error=None):
         if 'mail_card' in public:
             mail = {'mail_card': public['mail_card']}
         receipt = result.get('receipt') or {}
-        if not receipt and result.get('success') is not False:
+        if not receipt and result.get('success') is not False and not public.get('osm') and not public.get('trip'):
             continue
         cards[str(pk)] = {**public, 'operation_id': str(pk)}
     return {'runtime_receipts': cards, 'runtime_error': error, 'activation_notifications': activation,

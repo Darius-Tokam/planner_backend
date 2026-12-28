@@ -4,6 +4,7 @@ from datetime import timedelta
 from functools import lru_cache
 from hashlib import sha256
 from math import ceil
+from urllib.parse import urlsplit
 import os
 import logging
 import requests
@@ -29,7 +30,80 @@ def aws(service):
 
 
 def enabled():
+    """Amazon Location, including persistent address selection in the profile."""
     return os.getenv("PLANNER_ROUTING") == "aws"
+
+
+def _osm_endpoint(name):
+    # Service roots are operator configuration, never model or request parameters.
+    if os.getenv("PLANNER_ROUTING") != "osm":
+        return None
+    url = os.getenv("PLANNER_" + name + "_URL", "").strip().rstrip("/")
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower().rstrip(".")
+        if not host or parts.username is not None or parts.query or parts.fragment:
+            return None
+        if host in {"photon.komoot.io", "router.project-osrm.org", "routing.openstreetmap.de"}:
+            return None
+        if parts.scheme == "https" or (parts.scheme == "http" and (
+                host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".railway.internal"))):
+            return url
+    except ValueError:
+        pass
+    return None
+
+
+def photon_url():
+    if settings.DEBUG and os.getenv("PLANNER_ROUTING") == "osrm-test":
+        return "https://photon.komoot.io"
+    return _osm_endpoint("PHOTON")
+
+
+def osrm_url(mode):
+    if mode == "drive" and settings.DEBUG and os.getenv("PLANNER_ROUTING") == "osrm-test":
+        return "https://router.project-osrm.org"
+    return _osm_endpoint({"drive": "OSRM_DRIVE", "walk": "OSRM_WALK"}[mode])
+
+
+def photon_search(query, *, city_only=False):
+    """Temporary Canadian destinations. None is an outage, [] a genuine miss."""
+    base = photon_url()
+    if not base:
+        return None
+    try:
+        params = {"q": query, "lang": "fr", "limit": 5, "countrycode": "ca"}
+        if city_only:
+            params["layer"] = "city"
+        response = requests.get(
+            base + "/api/", params=params,
+            headers={"User-Agent": "PlannerAI/1.0 (https://planneria.app)"},
+            allow_redirects=False, timeout=(2, 4),
+        )
+        if response.status_code != 200:
+            return None
+        rows = []
+        for feature in response.json()["features"]:
+            info, geometry = feature["properties"], feature["geometry"]
+            if info.get("countrycode", "").upper() != "CA" or geometry["type"] != "Point":
+                continue
+            lon, lat = map(float, geometry["coordinates"])
+            if not (-180 <= lon <= 180 and -90 <= lat <= 90):
+                continue
+            street = " ".join(str(info[k]) for k in ("housenumber", "street") if info.get(k))
+            name = info.get("name") or street
+            if not name:
+                continue
+            parts = [name, street, info.get("city"), info.get("state")]
+            label = ", ".join(dict.fromkeys(p for p in parts if p))
+            city = info.get("type") == "city"
+            if city_only and not city:
+                continue
+            rows.append(dict(label=label, name=name, city=city, latitude=lat, longitude=lon))
+        return rows
+    except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as exc:
+        log.warning("Place lookup failed (%s)", type(exc).__name__)
+        return None
 
 
 def candidates(query):
@@ -138,24 +212,33 @@ def _road(origin, destination, mode, when, depart):
         route = aws("geo-routes").calculate_routes(**req)["Routes"][0]["Summary"]
         return route["Duration"], route["Distance"], "Amazon Location"
     # No silent fall-through from AWS to a public endpoint.
-    if (
-        settings.DEBUG
-        and mode == "drive"
-        and os.getenv("PLANNER_ROUTING") == "osrm-test"
-    ):
+    base = osrm_url(mode)
+    if base:
+        profile = "foot" if mode == "walk" else "driving"
+        # The geocoder covers more territory than the road graph. Never snap
+        # a remote endpoint to a road at the edge of the extract.
+        radius = 300 if mode == "walk" else 1000
         points = ";".join(
             f"{float(lon):.7f},{float(lat):.7f}" for lon, lat in (origin, destination)
         )
         response = requests.get(
-            "https://router.project-osrm.org/route/v1/driving/" + points,
-            params={"overview": "false"},
+            f"{base}/route/v1/{profile}/" + points,
+            params={"overview": "false", "radiuses": f"{radius};{radius}"},
             headers={
-                "User-Agent": "PlannerAI-Saguenay-validation/1.0 (https://planneria.app)"
+                "User-Agent": "PlannerAI/1.0 (https://planneria.app)"
             },
+            allow_redirects=False,
             timeout=(2, 6),
         )
+        if response.status_code == 400:
+            return None  # NoSegment / NoRoute. Never log the request URL.
         response.raise_for_status()
-        route = response.json()["routes"][0]
+        payload = response.json()
+        if payload.get("code") != "Ok" or any(
+            point.get("distance", 0) > radius for point in payload.get("waypoints", [])
+        ):
+            return None
+        route = payload["routes"][0]
         return route["duration"], route["distance"], "OSRM · OpenStreetMap"
     return None
 
@@ -179,6 +262,7 @@ def estimate(a, b, when, *, depart=False, mode=None, gps=False):
                 (
                     b.user_id,
                     os.getenv("PLANNER_ROUTING"),
+                    osrm_url(mode) if mode in ("drive", "walk") else None,
                     origin,
                     destination,
                     mode,

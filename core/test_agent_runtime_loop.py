@@ -41,7 +41,7 @@ class LoopTests(TransactionTestCase):
         self.assertIn('propose', result.output)
         self.assertEqual(list(self.run.operations.values_list('tool', flat=True)), ['list_tasks'])
         self.assertEqual(self.run.events.get(kind='plan').data['tools'], ['list_tasks', 'delete_task'])
-        self.assertEqual(self.run.events.get(kind='tool_result').data['step']['state'], 'done')
+        self.assertEqual(self.run.events.get(kind='tool_result').data['step']['state'], 'empty')
 
     def test_checked_options_allow_reporting_but_never_booking(self):
         from services.agent.tools import schedule_task_at
