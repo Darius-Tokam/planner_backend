@@ -95,6 +95,7 @@ class ChatAttachmentTests(TestCase):
                             _fingerprint(request([one, two], '2')))
 
 
+@override_settings(ROOT_URLCONF='core.legacy_chat_test_urls')
 class ChatBatchTransportTests(TransactionTestCase):
     def setUp(self):
         self.user = User.objects.create_user('batch', password='x')

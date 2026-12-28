@@ -16,6 +16,7 @@ from rest_framework.test import APIClient
 from core.models import ChatTurn, UploadedDocument
 
 
+@override_settings(ROOT_URLCONF='core.legacy_chat_test_urls')
 class DurableTransportTests(TestCase):
     def setUp(self):
         cache.clear()
@@ -210,6 +211,7 @@ class DurableTransportTests(TestCase):
         self.agent.process_message_stream.assert_called_once()
 
 
+@override_settings(ROOT_URLCONF='core.legacy_chat_test_urls')
 class ConcurrentAdmissionTests(TransactionTestCase):
     def test_overlapping_requests_execute_only_once_without_long_db_lock(self):
         cache.clear()

@@ -4,7 +4,8 @@ URL configuration for core app.
 from django.urls import path, include
 from rest_framework.routers import DefaultRouter
 from .runtime_views import (RuntimeConfigView, RuntimeRunListView, RuntimeRunView,
-                            RuntimeAnswerView, RuntimeStreamView)
+                            RuntimeAnswerView, RuntimeStreamView, SingleMessageView,
+                            RetiredStreamView, RetiredSuggestionsView)
 
 from .views import (
     # Auth
@@ -42,11 +43,8 @@ from .views import (
     AIConsentView,
     OnboardingStatusView,
     # Chat
-    ChatView,
     ChatUsageView,
     ChatTurnView,
-    ChatQuickRepliesView,
-    ChatStreamView,
     ChatDocumentView,
     ChatTranscriptionView,
     ConversationListView,
@@ -154,7 +152,7 @@ urlpatterns = [
     path('profile/onboarding-status/', OnboardingStatusView.as_view(), name='onboarding-status'),
 
     # Chat endpoint
-    path('chat/', ChatView.as_view(), name='chat'),
+    path('chat/', SingleMessageView.as_view(), name='chat'),
     path('chat/runtime/', RuntimeConfigView.as_view(), name='chat-runtime'),
     path('chat/runs/', RuntimeRunListView.as_view(), name='runtime-runs'),
     path('chat/runs/<uuid:run_id>/', RuntimeRunView.as_view(), name='runtime-run'),
@@ -162,8 +160,8 @@ urlpatterns = [
     path('chat/interactions/<uuid:interaction_id>/answer/', RuntimeAnswerView.as_view(), name='runtime-answer'),
     path('chat/usage/', ChatUsageView.as_view(), name='chat-usage'),
     path('chat/turns/<uuid:turn_id>/', ChatTurnView.as_view(), name='chat-turn'),
-    path('chat/quick-replies/', ChatQuickRepliesView.as_view(), name='chat-quick-replies'),
-    path('chat/stream/', ChatStreamView.as_view(), name='chat-stream'),
+    path('chat/quick-replies/', RetiredSuggestionsView.as_view(), name='chat-quick-replies'),
+    path('chat/stream/', RetiredStreamView.as_view(), name='chat-stream'),
     path('chat/documents/<int:pk>/', ChatDocumentView.as_view(), name='chat-document'),
     path('chat/documents/<int:pk>/file/', ChatDocumentView.as_view(), {'original': True}, name='chat-document-file'),
     path('chat/transcrire/', ChatTranscriptionView.as_view(), name='chat-transcrire'),

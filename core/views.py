@@ -1813,11 +1813,9 @@ class ConversationListView(APIView):
 
     def post(self, request):
         from core.models import Conversation
-        from services.agent_runtime.admission import default_engine
         conv = Conversation.objects.create(
             user=request.user,
             titre=str(request.data.get('titre') or "Nouvelle conversation")[:200],
-            engine_version=default_engine(request.user) if request.data.get('client_runtime') == 'v3' else 'v2',
         )
         return Response({
             'id': conv.pk,
@@ -1873,7 +1871,7 @@ class ConversationMessagesView(APIView):
             return Response({'error': 'Conversation introuvable.'},
                             status=status.HTTP_404_NOT_FOUND)
         msgs = (ConversationMessage.objects
-                .filter(conversation=conv)
+                .filter(conversation=conv, user=request.user)
                 .select_related('attachment')
                 .prefetch_related('attachments')
                 .order_by('-created_at', '-pk')[:200])
@@ -1885,7 +1883,7 @@ class ConversationMessagesView(APIView):
                 'role': m.role,
                 'content': m.content,
                 'created_at': m.created_at.isoformat(),
-                'metadata': m.metadata or {},
+                'metadata': ConversationMessageSerializer.public_metadata(m),
                 'attachments': [_chat_doc_data(doc) for doc in
                                 (sorted(m.attachments.all(), key=lambda doc: doc.pk)
                                  or ([m.attachment] if m.attachment else []))],

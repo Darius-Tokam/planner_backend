@@ -1,9 +1,11 @@
 import json
 import time
 import asyncio
+from uuid import uuid4
 from asgiref.sync import sync_to_async
 
 from django.http import StreamingHttpResponse
+from django.contrib.auth import get_user_model
 from django.db import close_old_connections, transaction
 from django.utils import timezone
 from django.core.exceptions import ValidationError
@@ -32,16 +34,13 @@ def usage_error(user):
 
 class RuntimeConfigView(APIView):
     def get(self, request):
-        engine = admission.default_engine(request.user)
         identifier = request.query_params.get('conversation_id')
         if identifier is not None:
             if not identifier.isdecimal() or len(identifier) > 18:
                 return Response({'error': 'Conversation invalide.'}, status=400)
-            engine = Conversation.objects.filter(user=request.user, pk=identifier, archivee=False).values_list(
-                'engine_version', flat=True).first()
-            if not engine:
+            if not Conversation.objects.filter(user=request.user, pk=identifier, archivee=False).exists():
                 return Response({'error': 'Conversation introuvable.'}, status=404)
-        return Response({'default_engine': engine, 'supported': ['v2', 'v3'],
+        return Response({'default_engine': 'v3', 'supported': ['v3'],
                          'conversation_id': int(identifier) if identifier is not None else None})
 
 
@@ -57,6 +56,9 @@ class RuntimeRunListView(APIView):
         denied = ai_consent_denied(request.user)
         if denied is not None:
             return denied
+        return self.submit(request)
+
+    def submit(self, request):
         from core.views import _validate_chat_files
         files = request.FILES.getlist('attachment')
         invalid = _validate_chat_files(files)
@@ -67,24 +69,91 @@ class RuntimeRunListView(APIView):
             return Response({'error': 'Écris un message de moins de 20 000 caractères ou joins un fichier.'}, status=400)
         try:
             # Replays do not consume quota and remain readable after a quota stop.
-            existing = AgentRun.objects.filter(pk=request.data.get('turn_id'), user=request.user).first()
+            turn_id = self.turn_id(request)
+            existing = AgentRun.objects.filter(pk=turn_id, user=request.user).first()
             if existing is None:
                 limited = usage_error(request.user)
                 if limited is not None:
                     return limited
-            run = admission.admit(request.user, request.data.get('conversation_id'), request.data.get('turn_id'),
-                message, _fingerprint(request), files, request.data.get('document_type', 'other'))
+            run = self.admit(request, turn_id, message, files)
         except Conversation.DoesNotExist:
             return Response({'error': 'Conversation introuvable.'}, status=404)
         except store.Conflict as exc:
             return Response({'code': 'run_conflict', 'error': str(exc)}, status=409)
         except (ValueError, TypeError, KeyError, ValidationError):
             return Response({'error': 'Identifiant ou demande invalide.'}, status=400)
+        return self.render_run(run)
+
+    def turn_id(self, request):
+        return request.data.get('turn_id')
+
+    def admit(self, request, turn_id, message, files):
+        return admission.admit(request.user, request.data.get('conversation_id'), turn_id,
+            message, _fingerprint(request), files, request.data.get('document_type', 'other'))
+
+    def render_run(self, run):
         from core.views import _chat_doc_data
         message_row = run.conversation.messages.filter(role='user', metadata__run_id=str(run.pk)).first()
         payload = admission.snapshot(run)
         payload['attachments'] = [_chat_doc_data(doc) for doc in message_row.attachments.all()] if message_row else []
         return Response(payload, status=202)
+
+
+def runtime_required():
+    return Response({'code': 'runtime_required',
+        'error': 'Actualise Planner pour continuer cette conversation dans le nouveau chat.'}, status=409)
+
+
+class SingleMessageView(RuntimeRunListView):
+    """Compatibility for MCP and schedule capture. Only V3 can execute."""
+
+    wait_seconds = 55
+
+    def submit(self, request):
+        if any(request.data.get(key) for key in (
+                'conversation_id', 'tap_demande', 'tap_option', 'tap_shifts', 'question_answer')):
+            return runtime_required()
+        return super().submit(request)
+
+    def turn_id(self, request):
+        return request.data.get('turn_id', uuid4())
+
+    def admit(self, request, turn_id, message, files):
+        fingerprint = _fingerprint(request)
+        with transaction.atomic():
+            # Serialize only the short creation of an implicit thread. A retry
+            # with the same UUID must not create a second thread or upload.
+            get_user_model().objects.select_for_update().get(pk=request.user.pk)
+            existing = AgentRun.objects.filter(user=request.user, pk=turn_id).first()
+            thread_id = existing.conversation_id if existing else Conversation.objects.create(user=request.user).pk
+            return admission.admit(request.user, thread_id, turn_id, message, fingerprint, files,
+                                   request.data.get('document_type', 'other'))
+
+    def render_run(self, run):
+        # The MCP client waits up to 90s. Never hold a transaction while waiting.
+        deadline = time.monotonic() + self.wait_seconds
+        while run.status in ('queued', 'running') and time.monotonic() < deadline:
+            time.sleep(0.5)
+            run.refresh_from_db(fields=['status', 'result'])
+        data = {'conversation_id': run.conversation_id, 'run_id': str(run.pk),
+                'status': run.status, 'quick_replies': []}
+        if run.status == 'completed':
+            return Response({**data, 'response': run.result.get('message', '')})
+        if run.status in admission.ACTIVE:
+            prompt = ('Planner attend ta réponse dans le chat.' if run.status == 'waiting'
+                      else 'Ta demande est en cours. Suis sa progression dans le chat.')
+            return Response({**data, 'response': prompt}, status=202)
+        return Response({**data, 'error': 'Demande interrompue. Vérifie le résultat dans le chat.'}, status=409)
+
+
+class RetiredStreamView(RuntimeRunListView):
+    def submit(self, request):
+        return runtime_required()
+
+
+class RetiredSuggestionsView(RuntimeRunListView):
+    def submit(self, request):
+        return Response({'quick_replies': []})
 
 
 class RuntimeRunView(APIView):

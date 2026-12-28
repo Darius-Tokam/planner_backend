@@ -983,8 +983,8 @@ class Conversation(models.Model):
     titre = models.CharField(max_length=200, default="Nouvelle conversation")
     epinglee = models.BooleanField(default=False)
     archivee = models.BooleanField(default=False)
-    # Pinned at creation: an open interaction never changes runtime mid-flight.
-    engine_version = models.CharField(max_length=16, default='v2')
+    # Retained on the wire for clients that look up the chat protocol.
+    engine_version = models.CharField(max_length=16, default='v3')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

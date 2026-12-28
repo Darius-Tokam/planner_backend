@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.db import close_old_connections
-from django.test import TransactionTestCase
+from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -44,6 +44,7 @@ def _attendre(condition, delai):
     return condition()
 
 
+@override_settings(ROOT_URLCONF='core.legacy_chat_test_urls')
 class FluxTourAbandonneTests(TransactionTestCase):
     def setUp(self):
         self.user = User.objects.create_user("abandon", password="pw-123456")

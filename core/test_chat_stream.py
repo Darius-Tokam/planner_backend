@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from django.contrib.auth.models import User
-from django.test import TestCase, TransactionTestCase
+from django.test import TestCase, TransactionTestCase, override_settings
 from rest_framework.test import APIClient
 
 from services.agent.agent import PlannerAgent
@@ -161,6 +161,7 @@ class AgentStreamTests(TestCase):
         self.assertIn("quick_replies", result)
 
 
+@override_settings(ROOT_URLCONF='core.legacy_chat_test_urls')
 class ChatStreamViewTests(TransactionTestCase):
     def setUp(self):
         self.user = User.objects.create_user("sse", password="pw-123456")

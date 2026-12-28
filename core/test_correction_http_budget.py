@@ -15,6 +15,7 @@ from core.models import BudgetJetonsJournalier, ReservationBudgetJetons
 from services.agent_v2.trace_tour import trace_courante
 
 
+@override_settings(ROOT_URLCONF='core.legacy_chat_test_urls')
 class HttpBudgetTests(TransactionTestCase):
     def setUp(self):
         cache.clear()

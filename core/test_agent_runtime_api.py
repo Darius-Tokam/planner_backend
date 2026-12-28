@@ -1,6 +1,7 @@
 from datetime import timedelta
 from tempfile import TemporaryDirectory
 from uuid import uuid4
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -12,7 +13,6 @@ from core.models import AgentInteraction, AgentInvocation, AgentRun, Conversatio
 from services.agent_runtime.store import emit
 
 
-@override_settings(PLANNER_RUNTIME_DEFAULT='v3')
 class RuntimeAPITests(TransactionTestCase):
     def setUp(self):
         self.user = get_user_model().objects.create_user('api-runtime')
@@ -44,6 +44,59 @@ class RuntimeAPITests(TransactionTestCase):
         assistants = [m for m in response.data['messages'] if m['role'] == 'assistant']
         self.assertEqual(len(assistants), 1)
         self.assertEqual(assistants[0]['metadata']['run_id'], run_id)
+
+    def test_migration_preserves_threads_and_retires_only_stale_turns(self):
+        from importlib import import_module
+        from types import SimpleNamespace
+        from django.apps import apps
+        from django.db import connection
+        from core.models import ChatTurn
+        migrate = import_module('core.migrations.0055_v3_for_everyone').migrate_threads
+        old = Conversation.objects.create(user=self.user, engine_version='v2', archivee=True, epinglee=True)
+        msg = old.messages.create(user=self.user, role='assistant', content='Historique')
+        stale = ChatTurn.objects.create(user=self.user, turn_id=uuid4(), status='running')
+        fresh = ChatTurn.objects.create(user=self.user, turn_id=uuid4(), status='running')
+        ChatTurn.objects.filter(pk=stale.pk).update(updated_at=timezone.now()-timedelta(days=1))
+        for _ in range(2):
+            migrate(apps, SimpleNamespace(connection=connection))
+        self.assertTrue(Conversation.objects.filter(pk=old.pk, engine_version='v3', archivee=True,
+                                                   epinglee=True, updated_at=old.updated_at).exists())
+        self.assertEqual(old.messages.get(pk=msg.pk).content, 'Historique')
+        self.assertEqual(ChatTurn.objects.get(pk=stale.pk).status, 'interrupted')
+        self.assertEqual(ChatTurn.objects.get(pk=fresh.pk).status, 'running')
+        self.assertEqual(self.post(turn_id=str(stale.turn_id)).status_code, 409)
+        self.assertFalse(AgentInvocation.objects.exists())
+
+    def test_migrated_transcript_includes_only_the_owners_text_and_no_old_approvals(self):
+        conv = self.conv
+        conv.messages.create(user=self.user, role='user', content='Le projet Atlas')
+        reply = conv.messages.create(user=self.user, role='assistant', content='Prévu lundi.',
+            metadata={'quick_replies': ['oui'], 'question_custom': {'id': 'ancien'}, 'activation_notifications': True})
+        conv.messages.create(user=self.other, role='user', content='Autre compte')
+        conv.messages.create(user=self.other, role='assistant', content='Autre réponse')
+        conv.messages.create(user=self.user, role='user', content='Non terminé')
+        run = AgentRun.objects.get(pk=self.post(message='Décale-le.').data['run_id'])
+        inputs = run.invocations.get().inputs
+        self.assertEqual([part['content'] for m in inputs['messages'] for part in m['parts']],
+                         ['Le projet Atlas', 'Prévu lundi.'])
+        messages = self.client.get(f'/api/conversations/{conv.pk}/messages/').data['messages']
+        self.assertEqual(next(m['metadata'] for m in messages if m['id'] == reply.pk), {'activation_notifications': True})
+        self.assertNotIn('Autre compte', str(messages))
+        self.assertIn('question_custom', conv.messages.get(pk=reply.pk).metadata)
+
+    @patch('core.runtime_views.SingleMessageView.wait_seconds', 0)
+    def test_mcp_retries_share_a_v3_run_and_never_replay_old_controls(self):
+        data = {'turn_id': str(uuid4()), 'message': 'Lis mon planning'}
+        first = self.client.post('/api/chat/', data)
+        self.assertEqual(first.status_code, 202)
+        self.assertEqual(AgentRun.objects.get().conversation.engine_version, 'v3')
+        self.assertEqual(self.client.post('/api/chat/', data).data, first.data)
+        self.assertEqual(self.client.post('/api/chat/', {**data, 'message': 'Autre'}).status_code, 409)
+        self.assertEqual(self.client.post('/api/chat/', {'tap_demande': 'ancienne', 'message': 'oui'}).status_code, 409)
+        self.assertEqual(self.client.post('/api/chat/stream/', data).status_code, 409)
+        self.assertEqual(self.client.post('/api/chat/quick-replies/', data).data, {'quick_replies': []})
+        self.assertEqual(Conversation.objects.count(), 2)
+        self.assertEqual(AgentInvocation.objects.count(), 1)
 
     def test_interrupted_effects_remain_visible_to_the_next_request(self):
         from services.agent_runtime.tools import execute_call
@@ -86,11 +139,13 @@ class RuntimeAPITests(TransactionTestCase):
         self.assertEqual(self.client.get(f"/api/chat/runs/{first.data['run_id']}/").status_code, 404)
         self.assertEqual(self.client.post('/api/chat/runs/', {}, format='json').status_code, 403)
 
-    def test_one_active_run_and_v2_conversation_stays_v2(self):
+    def test_one_active_run_and_late_legacy_creation_upgrades_on_admission(self):
         self.assertEqual(self.post().status_code, 202)
         self.assertEqual(self.post().status_code, 409)
-        legacy = Conversation.objects.create(user=self.user)
-        self.assertEqual(self.post(conversation_id=legacy.pk).status_code, 409)
+        legacy = Conversation.objects.create(user=self.user, engine_version='v2')
+        self.assertEqual(self.post(conversation_id=legacy.pk).status_code, 202)
+        legacy.refresh_from_db()
+        self.assertEqual(legacy.engine_version, 'v3')
 
     def test_snapshot_cursor_and_terminal_receipts(self):
         run_id = self.post().data['run_id']
@@ -119,11 +174,15 @@ class RuntimeAPITests(TransactionTestCase):
         resumed = run.invocations.order_by('number').last()
         self.assertEqual(resumed.inputs['interactions'][0]['tool_call_id'], 'hours')
 
-    def test_client_capability_required_for_new_v3_conversation(self):
+    @override_settings(PLANNER_RUNTIME_DEFAULT='v2', PLANNER_V3_USER_IDS='999999')
+    def test_v3_for_every_client_including_older_apps(self):
         old = self.client.post('/api/conversations/', {}, format='json')
         new = self.client.post('/api/conversations/', {'client_runtime': 'v3'}, format='json')
-        self.assertEqual(old.data['engine_version'], 'v2')
+        self.assertEqual(old.data['engine_version'], 'v3')
         self.assertEqual(new.data['engine_version'], 'v3')
+        info = self.client.get('/api/chat/runtime/').data
+        self.assertEqual(info['default_engine'], 'v3')
+        self.assertEqual(info['supported'], ['v3'])
 
     def test_invalid_identifier_is_400_and_stream_replays_after_cursor(self):
         self.assertEqual(self.post(turn_id='not-a-uuid').status_code, 400)

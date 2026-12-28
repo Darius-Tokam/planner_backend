@@ -118,14 +118,14 @@ class ChatUploadPreservesNameTests(APITestCase):
         self.user.profile.ai_consent_at = timezone.now()
         self.user.profile.save()
 
-    @patch("core.views.DocumentProcessor")
-    def test_chat_upload_keeps_original_filename(self, mock_proc):
+    @patch("core.runtime_views.SingleMessageView.wait_seconds", 0)
+    def test_chat_upload_keeps_original_filename(self):
         r = self.client.post(
             reverse("chat"),
             {"message": "", "attachment": SimpleUploadedFile("horaire_cours.pdf", _PDF)},
             format="multipart",
         )
-        self.assertEqual(r.status_code, 200, getattr(r, "data", r))
+        self.assertEqual(r.status_code, 202, getattr(r, "data", r))
         doc = UploadedDocument.objects.filter(user=self.user).latest("id")
         self.assertEqual(doc.file_name, "horaire_cours.pdf")
         self.assertNotIn(".", doc.file.name.split("/")[-1])

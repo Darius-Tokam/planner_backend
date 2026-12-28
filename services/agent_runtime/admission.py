@@ -1,28 +1,26 @@
 import json
 from uuid import UUID
 
-from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
-from core.models import AgentInvocation, AgentRun, Conversation, ConversationMessage, UploadedDocument
-from .context import bounded_history
+from core.models import AgentInvocation, AgentRun, ChatTurn, Conversation, ConversationMessage, UploadedDocument
+from .context import bounded_history, prior_transcript
 from . import store
 
 ACTIVE = ('queued', 'running', 'waiting')
-
-
-def default_engine(user):
-    cohort = {part.strip() for part in str(getattr(settings, 'PLANNER_V3_USER_IDS', '')).split(',')}
-    return 'v3' if getattr(settings, 'PLANNER_RUNTIME_DEFAULT', 'v2') == 'v3' or str(user.pk) in cohort else 'v2'
 
 
 def admit(user, conversation_id, turn_id, message, fingerprint, files=(), document_type='other'):
     turn_id = UUID(str(turn_id))
     with transaction.atomic():
         conversation = Conversation.objects.select_for_update().get(pk=conversation_id, user=user, archivee=False)
-        if conversation.engine_version != 'v3':
-            raise store.Conflict('Cette conversation utilise le moteur précédent.')
+        if conversation.engine_version == 'v2':
+            # An old instance may have created a thread during the rolling deploy.
+            conversation.engine_version = 'v3'
+            conversation.save(update_fields=['engine_version'])
+        if ChatTurn.objects.filter(user=user, turn_id=turn_id).exists():
+            raise store.Conflict('Cette demande a déjà été envoyée. Consulte son historique.')
         existing = AgentRun.objects.filter(pk=turn_id).first()
         if existing:
             if existing.user_id != user.pk or existing.conversation_id != conversation.pk or existing.payload_hash != fingerprint:
@@ -32,7 +30,7 @@ def admit(user, conversation_id, turn_id, message, fingerprint, files=(), docume
             raise store.Conflict('Termine la demande en cours ou réponds à sa question avant d’en envoyer une autre.')
         completed = conversation.agent_runs.filter(user=user, status='completed').order_by('-created_at', '-pk')
         latest = completed.only('messages', 'created_at').first()
-        history, omitted = bounded_history(latest.messages if latest else [])
+        history, omitted = bounded_history(latest.messages if latest else prior_transcript(conversation))
         now = timezone.localtime()
         context = {'message_received_at': now.isoformat(), 'date': now.date().isoformat(),
                    'timezone': timezone.get_current_timezone_name(), 'omitted_turns': omitted,

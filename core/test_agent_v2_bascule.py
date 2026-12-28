@@ -15,13 +15,14 @@ from core.lecture_flux import corps_du_flux
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
-from django.test import TestCase, TransactionTestCase
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from core.models import ConversationMessage
 
 
+@override_settings(ROOT_URLCONF='core.legacy_chat_test_urls')
 class AiguillageTests(TransactionTestCase):
     def setUp(self):
         self.client = APIClient()

@@ -149,10 +149,10 @@ class ChatEndpointTest(APITestCase):
     def test_chat_returns_agent_response(self):
         """View wiring works when the agent succeeds (agent mocked)."""
         self.client.force_authenticate(user=self.user)
-        fake = {'response': 'Bonjour !', 'quick_replies': [], 'blocks_created': [], 'tasks_created': []}
-        # Depuis la bascule du 2026-08-30, le chemin par defaut est v2.
-        with patch('services.agent_v2.conversation.AgentConversation') as MockAgent:
-            MockAgent.return_value.process_message.return_value = fake
+        from core.models import AgentRun
+        def finish(_):
+            AgentRun.objects.filter(user=self.user).update(status='completed', result={'message': 'Bonjour !'})
+        with patch('core.runtime_views.time.sleep', side_effect=finish):
             resp = self.client.post(reverse('chat'), {'message': 'salut'})
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         self.assertEqual(resp.data['response'], 'Bonjour !')
