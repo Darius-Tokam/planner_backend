@@ -28,6 +28,49 @@ class LoopTests(TransactionTestCase):
     def deps(self):
         return Dependencies(str(self.run.pk), str(self.invocation.pk))
 
+    def test_checklist_streams_with_first_read_without_authorizing_a_write(self):
+        async def stream(messages, info):
+            if any(isinstance(part, ToolReturnPart) for m in messages for part in m.parts):
+                yield 'Voici ce que je propose.'
+            else:
+                yield {0: DeltaToolCall(name='plan_steps', tool_call_id='plan',
+                                        json_args='{"tools":["list_tasks","delete_task"]}'),
+                       1: DeltaToolCall(name='list_tasks', tool_call_id='read', json_args='{}')}
+        result = async_to_sync(build_agent(FunctionModel(stream_function=stream)).run)(
+            'Propose un tri sans rien supprimer', deps=self.deps())
+        self.assertIn('propose', result.output)
+        self.assertEqual(list(self.run.operations.values_list('tool', flat=True)), ['list_tasks'])
+        self.assertEqual(self.run.events.get(kind='plan').data['tools'], ['list_tasks', 'delete_task'])
+        self.assertEqual(self.run.events.get(kind='tool_result').data['step']['state'], 'done')
+
+    def test_checked_options_allow_reporting_but_never_booking(self):
+        from services.agent.tools import schedule_task_at
+        from services.agent_runtime.decision import decision_pending, can_report_options
+        from services.agent_runtime.tools import execute_call
+        day = (timezone.localdate() + timezone.timedelta(days=3)).isoformat()
+        args = dict(title='Appel', date=day, start_time='10:00', end_time='11:00')
+        self.assertTrue(schedule_task_at.execute(self.user, **args).success)
+        async def stream(messages, info):
+            replies = [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
+            n = len(replies)
+            if n == 0:
+                yield {0: DeltaToolCall(name='schedule_task_at', tool_call_id='conflict',
+                                        json_args=json.dumps(dict(args, title='Réunion')))}
+            elif n < 3:
+                self.assertFalse(can_report_options(messages))
+                yield {0: DeltaToolCall(name='find_free_slots', tool_call_id=f'read{n}',
+                                        json_args=json.dumps(dict(date=day, min_duration_minutes=n*30)))}
+            else:
+                self.assertTrue(decision_pending(messages))
+                self.assertTrue(can_report_options(messages))
+                self.assertNotIn('schedule_task_at', [t.name for t in info.function_tools])
+                yield 'Voici les autres horaires possibles.'
+        result = async_to_sync(build_agent(FunctionModel(stream_function=stream)).run)('Propose', deps=self.deps())
+        self.assertIn('horaires', result.output)
+        denied = execute_call(self.run.pk, 'extra', 'schedule_task_at',
+                              dict(args, start_time='12:00', end_time='13:00'))
+        self.assertEqual(denied['cause'], 'decision_pending')
+
     def test_language_instruction_survives_tool_roundtrip_without_rewriting_titles(self):
         from services.chat_language import CHAT_LANGUAGE
         title = 'Review launch plan'

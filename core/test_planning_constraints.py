@@ -17,6 +17,7 @@ class PlanningConstraintTests(TestCase):
     def setUp(self):
         self.user = get_user_model().objects.create_user('constraint-reader')
         self.day = date(2030, 11, 28)
+        self.user.profile.use_fixed_transport = True
         self.user.profile.transport_time_minutes = 20
         self.user.profile.save()
         self.course = RecurringBlock.objects.create(

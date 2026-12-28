@@ -21,9 +21,23 @@ def mutations_confirmees(registre):
     return bool(mutations) and all(a.etat_verifie for a in mutations)
 
 
+def verification_possible(registre):
+    if any(a.est_mutation and a.succes for a in registre.actions):
+        return mutations_confirmees(registre)
+    # A rejected booking with an explicit no-write receipt can still be
+    # followed by a verified suggestion. Never certify an uncertain write.
+    if any(a.est_mutation and (not isinstance(a.donnees, dict) or a.donnees.get("mutated") is not False)
+           for a in registre.actions):
+        return False
+    return any(a.succes and isinstance(a.donnees,dict) and
+               (a.donnees.get('journeys') or a.outil=='estimate_trip' or
+                (a.outil == 'find_free_slots' and any('journeys' in s for s in a.donnees.get('free_slots', []))))
+               for a in registre.actions)
+
+
 def etat_a_verifier(texte, registre):
     """Pas de certification sur des preuves tronquées ni de relecture manquante."""
-    if not mutations_confirmees(registre):
+    if not verification_possible(registre):
         return None
     etat = {'reponse_assistant': texte, 'resultats_et_recus': preuves(registre)}
     return etat if len(json.dumps(etat, ensure_ascii=False, default=str)) <= 16000 else None
@@ -68,5 +82,5 @@ def enregistrer(registre, texte, verdict):
 
 
 def est_attestee(registre, texte):
-    return bool(registre is not None and mutations_confirmees(registre)
+    return bool(registre is not None and verification_possible(registre)
                 and getattr(registre, 'prose_attestee', None) == (texte.strip(), empreinte(registre)))

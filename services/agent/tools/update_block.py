@@ -31,6 +31,7 @@ class Parametres(BaseModel):
         default=None,
         description="Nouvelle heure de fin (HH:MM)",
     )
+    place_id: int | None = Field(None, ge=1, description="Lieu confirmé issu de search_places.")
     location: str | None = Field(
         default=None,
         max_length=commun.LOCATION_MAX_LENGTH,
@@ -59,6 +60,12 @@ PARAMETERS = Parametres.model_json_schema()
 
 
 def execute(user: User, **kwargs) -> ToolResult:
+    venue = None
+    if kwargs.get('place_id'):
+        from core.models import UserPlace
+        venue = UserPlace.objects.filter(user=user,confirmed=True,pk=kwargs['place_id']).first()
+        if not venue:
+            return ToolResult(False, cause='invalid_place',message="Lieu inconnu. Utilise search_places.")
     block_id = kwargs["block_id"]
     try:
         block = RecurringBlock.objects.get(id=block_id, user=user, active=True)
@@ -146,7 +153,7 @@ def execute(user: User, **kwargs) -> ToolResult:
         new_start,
         new_end,
         night,
-        exclude_id=block.id,
+        exclude_id=block.id, proposed_place=venue,
         new_is_flexible=new_is_flexible, start_date=block.start_date, end_date=block.end_date,
     )
     if conflicts:
@@ -171,7 +178,11 @@ def execute(user: User, **kwargs) -> ToolResult:
 
     if kwargs.get("title") is not None:
         block.title = kwargs["title"]
-    if kwargs.get("location") is not None:
+    if venue:
+        block.place = venue
+        block.location = venue.name
+    elif kwargs.get("location") is not None:
+        block.place = None
         block.location = kwargs["location"]
     if kwargs.get("block_type") is not None:
         block.block_type = kwargs["block_type"]

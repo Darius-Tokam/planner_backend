@@ -36,6 +36,7 @@ class _FakeResp:
         return False
 
 
+@patch.dict("os.environ", PLANNER_LEGACY_GEOCODER="https://private.example/search")
 class GeocodingServiceTests(TestCase):
     @patch("services.geocoding.urllib.request.urlopen")
     def test_geocode_ok(self, mock_open):

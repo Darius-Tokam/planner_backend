@@ -103,6 +103,7 @@ router.register(r'recurrence-series', RecurrenceSeriesViewSet, basename='recurre
 router.register(r'goals', GoalViewSet, basename='goal')
 
 urlpatterns = [
+    path('mail/', include('courriels.urls')),
     # Auth endpoints
     path('schedule/place/', SchedulePlaceView.as_view(), name='schedule-place'),
     path('auth/register/', RegisterView.as_view(), name='register'),

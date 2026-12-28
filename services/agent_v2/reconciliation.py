@@ -27,6 +27,7 @@ LECTURES: dict[str, str] = {
     "clear_all_blocks": "list_blocks",
     "skip_block_occurrence": "get_today_schedule",
     "replace_block_occurrence": "get_today_schedule",
+    "replace_schedule": "get_week_schedule",
     "restore_block_occurrence": "get_today_schedule",
     "create_task": "list_tasks",
     "update_task": "list_tasks",
@@ -150,6 +151,8 @@ def _placement(user, action):
         parametres["title"] = parametres.get("replacement_title", donnees["title"])
     attendu = _attendu(donnees, parametres,
                       {"id", "date", "title", "start_time", "end_time", "overnight"})
+    if parametres.get('place_id'):
+        attendu['place_id'] = parametres['place_id']
     if parametres.get('scheduled_block_id'):
         attendu['id'] = parametres['scheduled_block_id']
     if parametres.get('task_id'):
@@ -159,6 +162,8 @@ def _placement(user, action):
         observe = {"id": sb.pk, "task_id": sb.task_id, "date": sb.date.isoformat(), "title": sb.task.title,
                    "start_time": sb.start_time.strftime("%H:%M"),
                    "end_time": "00:00" if sb.ends_at_midnight else sb.end_time.strftime("%H:%M"), "overnight": False}
+        if 'place_id' in attendu:
+            observe['place_id'] = sb.task.place_id
         if donnees.get("overnight"):
             # Une nuit est conservée en deux lignes. Les deux sont nécessaires.
             queue = ScheduledBlock.objects.filter(
@@ -232,6 +237,41 @@ def _plan(user, action):
                  "end_time": override.end_time.strftime("%H:%M")} if override else None,
             ))
     return preuves
+
+
+def batch_checks(user, params, data):
+    """Prove each requested placement, released segment, retained task and skipped date."""
+    from types import SimpleNamespace
+    from core.models import RecurringBlockException, ScheduledBlock, Task
+    entries, placed = params.get('placements', []), data.get('placed', [])
+    if not entries or len(entries) != len(placed):
+        return []
+    checks = []
+    for expected, actual in zip(entries, placed):
+        check = _placement(user, SimpleNamespace(outil='schedule_task_at', parametres=expected,
+                                               donnees={'scheduled_block': actual}))
+        if not check:
+            return []
+        checks.extend(check)
+    for target in data.get('shifted', []):
+        from core.models import RecurringBlockOverride
+        model = RecurringBlockOverride if target['action'] == 'skip' else ScheduledBlock
+        lookup = {'recurring_block_id': target['id']} if model is RecurringBlockOverride else {
+            'pk': target['id'], 'task_id': target['task_id']}
+        match = model.objects.filter(user=user, date=target['date'], start_time=target['start_time'],
+                                     end_time=target['end_time'], **lookup).exists()
+        checks.append(_preuve(model.__name__, target, {'shifted': True}, {'shifted': match}))
+    for target in data['released']:
+        if target['action'] == 'skip':
+            exists = RecurringBlockException.objects.filter(user=user, recurring_block_id=target['id'],
+                                                            date=target['date']).exists()
+            checks.append(_preuve('RecurringBlockException', target, {'existe': True}, {'existe': exists}))
+        else:
+            exists = ScheduledBlock.objects.filter(user=user, pk__in=target['segments']).exists()
+            retained = Task.objects.filter(user=user, pk=target['task_id'], completed=False).exists()
+            checks.append(_preuve('ScheduledBlock', target, {'existe': False, 'task_retained': True},
+                                  {'existe': exists, 'task_retained': retained}))
+    return checks
 
 
 def _postconditions(user, action):
@@ -339,6 +379,8 @@ def _postconditions(user, action):
     if outil in ("create_goal", "update_goal"):
         return _objets(user, action, Goal, _goal_to_dict, [d.get("goal", {})],
                        {"title", "description", "goal_type", "deadline", "progress", "status"}, "goal_id"), False
+    if outil == 'replace_schedule':
+        return batch_checks(user, p, d), False
     if outil in ("schedule_task_at", "replace_block_occurrence"):
         preuves = _placement(user, action)
         if outil == "replace_block_occurrence":

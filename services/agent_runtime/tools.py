@@ -9,8 +9,10 @@ from django.utils import timezone
 from pydantic import ValidationError
 
 from core.models import AgentInteraction, AgentRun
-from .catalog import TOOL_MAP
+from .catalog import MAIL_TOOLS, TOOL_MAP
+from . import mail_sources
 from services.agent.tools.base import ToolResult
+from services.agent.tools import replace_schedule
 from services.agent_v2.registre import Registre
 from services.agent_v2.reconciliation import reconcilier
 from . import policy, store
@@ -83,8 +85,13 @@ def defer(run, call_id, kind, question, prepared=None):
 
 
 def execute_call(run_id, call_id, name, arguments):
+    from .progress import update
+    update(run_id, call_id, name, 'running')
     result = _execute_call_db(run_id, call_id, name, arguments)
+    if result.get('status') == 'waiting':
+        update(run_id, call_id, name, 'waiting')
     if result.get('success') is False and 'operation_id' not in result:
+        update(run_id, call_id, name, 'failed')
         # Keep a diagnosis without storing model arguments or user content.
         store.emit(run_id, 'tool_rejected', {
             'tool': name if name in TOOL_MAP else 'unknown', 'cause': result.get('cause'),
@@ -105,6 +112,8 @@ def _execute_call_db(run_id, call_id, name, arguments):
     args, error = arguments_for(name, arguments)
     if error:
         return error
+    if name == mail_sources.NAME:
+        return _read_mail_source(run_id, call_id, args)
     with transaction.atomic():
         run = AgentRun.objects.select_for_update().select_related('user').get(pk=run_id)
         if run.status == 'cancelled':
@@ -121,6 +130,8 @@ def _execute_call_db(run_id, call_id, name, arguments):
             if existing.arguments_hash != signature:
                 return failure('call_identity_conflict', 'Cet identifiant d’appel a déjà été utilisé.')
             return existing.result
+        if name in policy.EFFECTS and run.operations.filter(tool__in=MAIL_TOOLS).exists():
+            return failure('mail_review_required', 'Confirme ce changement depuis la carte Courriels.')
         interaction = run.interactions.filter(tool_call_id=call_id).first()
         if interaction:
             if interaction.prepared.get('signature') != signature:
@@ -156,6 +167,8 @@ def _execute_call_db(run_id, call_id, name, arguments):
                 return store.commit_operation(run.pk, call_id, name, args, missing_device)
         try:
             targets = policy.snapshot(run.user, name, args)
+        except replace_schedule.InvalidPlan as exc:
+            return failure('invalid_plan', str(exc))
         except policy.UnresolvedTarget as exc:
             return failure('ambiguous_target' if exc.candidates else 'target_not_found',
                            "Vérifie la date et choisis une seule cible avant de demander confirmation.",
@@ -172,14 +185,39 @@ def _execute_call_db(run_id, call_id, name, arguments):
             if refused:
                 return failure('user_declined', 'L’utilisateur a refusé cette action. Continue les autres demandes indépendantes.')
             return defer(run, call_id, 'confirmation', {
-                'question': ('Envoyer maintenant cette notification à tes appareils abonnés ?'
+                'question': (replace_schedule.question(args, targets['targets']) if name == 'replace_schedule' else
+                             'Envoyer maintenant cette notification à tes appareils abonnés ?'
                              if name == 'send_notification' else
                              'Modifier le trajet de ce lieu pour tous ces éléments ?'
                              if targets.get('shared_place') else 'Confirmer cette action ?'),
+                **({'schedule_plan': replace_schedule.card(run.user, args, targets)} if name == 'replace_schedule' else {}),
                 'tool': name, 'arguments': effect_args,
                 'targets': targets['targets']}, {'tool': name, 'arguments': args,
                 'signature': signature, 'snapshot': targets})
         return perform(run, call_id, name, args)
+
+
+def _read_mail_source(run_id, call_id, args):
+    # Gmail and model calls can take seconds. Do not hold a lock on the account while waiting.
+    from core.ai_consent import has_ai_consent
+    run = AgentRun.objects.select_related('user').get(pk=run_id)
+    if run.status == 'cancelled' or not has_ai_consent(run.user):
+        return failure('access_denied', 'Demande annulée ou consentement retiré.')
+    existing = run.operations.filter(tool_call_id=call_id).first()
+    if existing:
+        if existing.arguments_hash != store.digest({'tool': mail_sources.NAME, 'arguments': args}):
+            return failure('call_identity_conflict', 'Cet identifiant appartient à un autre appel.')
+        # Replay only while the same authorization is still current.
+        if not mail_sources.current(run.user, existing.result.get('_mail_versions', [])):
+            return mail_sources.unavailable().to_dict()
+        return {k: v for k, v in existing.result.items() if k != '_mail_versions'}
+    result, versions = mail_sources.lookup(run.user, mail_sources.Parametres.model_validate(args))
+    def commit():
+        if AgentRun.objects.filter(pk=run_id, status='cancelled').exists() or not mail_sources.current(run.user, versions):
+            return mail_sources.unavailable().to_dict()
+        return {**result.to_dict(), '_mail_versions': versions}
+    recorded = store.commit_operation(run_id, call_id, mail_sources.NAME, args, commit)
+    return {k: v for k, v in recorded.items() if k != '_mail_versions'}
 
 
 def missing_device():
@@ -187,7 +225,7 @@ def missing_device():
             'notification_activation_required': True}
 
 
-def perform(run, call_id, name, args, *, approved=False, targets=None, proposal=None):
+def perform(run, call_id, name, args, *, approved=False, targets=None, proposal=None, shifts=None):
     def effect():
         if name == 'send_notification':
             from core.models import AgentDelivery, AgentOperation
@@ -207,7 +245,10 @@ def perform(run, call_id, name, args, *, approved=False, targets=None, proposal=
         values = TOOL_MAP[name].Parametres.model_validate(typed).model_dump(exclude_unset=True)
         if approved and name in ('cancel_scheduled_block', 'clear_all_blocks'):
             values['_target_ids'] = targets or {}
-        if proposal is not None:
+        if name == 'replace_schedule' and approved:
+            values['_approved_fingerprint'] = proposal['fingerprint']
+            values['_shifts'] = shifts
+        elif proposal is not None:
             values['_expected_entries'] = proposal['fingerprint']
             if name == 'organize_day':
                 values['_arrangement'] = proposal['plan'][0]
@@ -273,7 +314,13 @@ def perform(run, call_id, name, args, *, approved=False, targets=None, proposal=
 
 def resume_interaction(interaction_id):
     # Send only after the outbox and approved operation commit.
-    return finish_delivery(_resume_interaction_db(interaction_id))
+    result = finish_delivery(_resume_interaction_db(interaction_id))
+    if result.get('success') is False and 'operation_id' not in result:
+        from .progress import update
+        interaction = AgentInteraction.objects.get(pk=interaction_id)
+        update(interaction.run_id, interaction.tool_call_id, interaction.prepared.get('tool'),
+               'declined' if result.get('cause') == 'user_declined' else 'failed')
+    return result
 
 
 def _resume_interaction_db(interaction_id):
@@ -311,12 +358,12 @@ def _resume_interaction_db(interaction_id):
                            {'open_decisions': pending})
         try:
             current = policy.snapshot(run.user, name, args, prepared=prepared.get('snapshot'))
-        except (ObjectDoesNotExist, policy.UnresolvedTarget):
+        except (ObjectDoesNotExist, policy.UnresolvedTarget, replace_schedule.InvalidPlan):
             return failure('target_changed', 'La cible a changé ou disparu. Relis-la avant de proposer une action.')
         if current != prepared['snapshot'] or (name in policy.PLANS and 'plan' not in current):
             return failure('target_changed', 'La cible a changé depuis la confirmation. Aucune action exécutée.')
         targets = {}
         for target in current['targets']:
             targets.setdefault(target['model'], []).append(target['id'])
-        return perform(run, interaction.tool_call_id, name, args, approved=True, targets=targets,
-                       proposal=current if name in policy.PLANS else None)
+        return perform(run, interaction.tool_call_id, name, args, approved=True, targets=targets, shifts=interaction.answer.get("shifts"),
+                       proposal=current if name in policy.PLANS or name == "replace_schedule" else None)

@@ -109,6 +109,30 @@ class RuntimeReviewTests(TransactionTestCase):
         from services.agent_runtime.engine import _read_turn
         self.assertIn('mardi', _read_turn(next_run.pk, str(self.run.pk), 'prompt', 0, 1000)['data'])
 
+    def test_older_conversation_lookup_is_paged_scoped_and_read_only(self):
+        from services.agent_runtime.engine import _earlier_turns, _read_turn
+        self.run.status = 'completed'
+        self.run.prompt = 'Ma première correction'
+        self.run.save()
+        other = Conversation.objects.create(user=self.user, engine_version='v3')
+        hidden = AgentRun.objects.create(user=self.user, conversation=other, status='completed',
+            prompt='Autre fil', payload_hash='invisible')
+        for i in range(11):
+            AgentRun.objects.create(user=self.user, conversation=self.conv, status='completed',
+                prompt=str(i) * 400, payload_hash=str(i))
+        current = admission.admit(self.user, self.conv.pk, uuid4(), 'Et le premier ?', 'next')
+        first = _earlier_turns(current.pk)
+        second = _earlier_turns(current.pk, first['next_offset'])
+        self.assertEqual(len(first['turns']), 10)
+        self.assertEqual(len(first['turns'][0]['request_preview']), 240)
+        self.assertEqual(len(second['turns']), 2)
+        self.assertIsNone(second['next_offset'])
+        self.assertEqual(second['turns'][-1]['run_id'], str(self.run.pk))
+        self.assertEqual(_read_turn(current.pk, self.run.pk, 'prompt', 0, 200)['data'], self.run.prompt)
+        self.assertFalse(_read_turn(current.pk, hidden.pk, 'prompt', 0, 200)['success'])
+        self.assertFalse(_earlier_turns(current.pk, -1)['success'])
+        self.assertFalse(current.operations.exists())
+
     def test_attempt_and_reservation_are_admitted_atomically(self):
         from services.agent_runtime.model import start_attempt
         from core.models import ReservationBudgetJetons

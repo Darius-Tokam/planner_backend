@@ -60,6 +60,8 @@ class Command(BaseCommand):
                     if delivered:
                         PushSendLog.objects.create(**log_fields)
                         task_alerts += delivered
+        from services.journey_alerts import notify_due
+        notify_due(timezone.localtime(now))
         self.stdout.write(
             f'Alertes: {sent} rappel(s) envoyes, {missed} manque(s), '
             f'{task_alerts} appareil(s) pour les taches.'

@@ -16,12 +16,13 @@ from .catalog import TOOL_MAP, description_for
 from . import policy, store
 from .prompts import SYSTEM
 from .tools import execute_call, schema_for, failure
-from .decision import DecisionModel, decision_pending, waits_for_question
+from .decision import DecisionModel, decision_pending, waits_for_question, can_report_options
 
 CORE_TOOLS = frozenset({
+    'list_mail_connections', 'list_mail_proposals', 'search_mail', 'search_mail_sources',
     'list_tasks', 'create_task', 'update_task', 'complete_task', 'delete_task',
-    'list_blocks', 'create_block', 'update_block', 'delete_block', 'schedule_task_at',
-    'get_today_schedule', 'get_week_schedule', 'find_free_slots',
+    'list_blocks', 'create_block', 'update_block', 'delete_block', 'schedule_task_at', 'replace_schedule',
+    'get_today_schedule', 'get_week_schedule', 'find_free_slots', 'search_places', 'estimate_trip',
     'list_goals', 'create_goal', 'update_goal', 'manage_reminder', 'list_reminders',
     'send_notification', 'read_planning_skill', 'ask_question_custom',
 })
@@ -97,6 +98,12 @@ def durable_tool(run_id, call_id, name, arguments):
     return execute_call(run_id, call_id, name, arguments)
 
 
+@DBOS.step(name='planner.v3.plan_steps', retries_allowed=False)
+def durable_plan(run_id, tools):
+    from .progress import plan
+    return plan(run_id, tools)
+
+
 def _read_result(run_id, operation_id, path, offset, limit, section='data'):
     # Scope to this conversation's owner; no arbitrary database object read.
     from core.models import AgentRun
@@ -109,6 +116,10 @@ def _read_result(run_id, operation_id, path, offset, limit, section='data'):
                                                run__conversation_id=run.conversation_id).first()
     if operation is None:
         return failure('result_not_found', 'Résultat absent de cette conversation.')
+    if operation.tool == 'search_mail_sources':
+        from .mail_sources import current
+        if not current(run.user, operation.result.get('_mail_versions', [])):
+            return failure('box_unavailable', 'Accès modifié. Revérifie la boîte.')
     if section not in ('data', 'receipt') or section not in operation.result:
         return failure('invalid_path', 'Section absente du résultat.')
     value = operation.result[section]
@@ -120,6 +131,28 @@ def _read_result(run_id, operation_id, path, offset, limit, section='data'):
     return bounded_page(value, offset, limit, path)
 
 
+def _earlier_turns(run_id, offset=0):
+    """Page older conversation references without loading transcripts or other chats."""
+    from django.db.models.functions import Substr
+    from core.models import AgentRun
+    if not 0 <= offset <= 100000:
+        return failure('invalid_page', 'Décalage invalide.')
+    run = AgentRun.objects.only('user_id', 'conversation_id', 'created_at').get(pk=run_id)
+    page = list(AgentRun.objects.filter(
+        user_id=run.user_id, conversation_id=run.conversation_id, status='completed',
+        created_at__lt=run.created_at,
+    ).order_by('-created_at', '-pk').annotate(preview=Substr('prompt', 1, 240))
+        .values('id', 'created_at', 'preview')[offset:offset + 11])
+    return {'turns': [{'run_id': str(item['id']), 'at': item['created_at'].isoformat(),
+                       'request_preview': item['preview']} for item in page[:10]],
+            'next_offset': offset + 10 if len(page) > 10 else None}
+
+
+@DBOS.step(name='planner.v3.earlier_turns', retries_allowed=False)
+def durable_earlier_turns(*args):
+    return _earlier_turns(*args)
+
+
 def _read_turn(run_id, previous_id, field, offset, limit):
     from core.models import AgentRun
     try:
@@ -128,7 +161,7 @@ def _read_turn(run_id, previous_id, field, offset, limit):
         return failure('invalid_reference', 'Référence de demande invalide.')
     run = AgentRun.objects.get(pk=run_id)
     previous = AgentRun.objects.filter(pk=previous_id, user_id=run.user_id,
-        conversation_id=run.conversation_id).exclude(pk=run.pk).first()
+        conversation_id=run.conversation_id, created_at__lt=run.created_at, status='completed').first()
     if previous is None or field not in ('prompt', 'answer', 'operations'):
         return failure('turn_not_found', 'Demande ou champ absent de cette conversation.')
     value = (previous.prompt if field == 'prompt' else previous.result.get('message', '') if field == 'answer'
@@ -228,14 +261,25 @@ def build_agent(model, *, durable=False):
         fn = durable_read_turn if ctx.deps.durable else _read_turn
         return await sync_to_async(fn)(ctx.deps.run_id, run_id, field, offset, limit)
 
-    tools.extend([Tool(read_turn, takes_ctx=True, description='Relit prompt, answer ou operations d’une demande précédente par référence, sans perdre les corrections anciennes.'),
+    async def list_earlier_turns(ctx, offset: int = 0):
+        fn = durable_earlier_turns if ctx.deps.durable else _earlier_turns
+        return await sync_to_async(fn)(ctx.deps.run_id, offset)
+
+    async def plan_steps(ctx, tools: list[str]):
+        from .progress import plan
+        fn = durable_plan if ctx.deps.durable else plan
+        return await sync_to_async(fn)(ctx.deps.run_id, tools)
+
+    tools.extend([Tool(plan_steps, takes_ctx=True, description='Affiche le plan de cette demande complexe. De 2 à 8 noms d’outils métier dans l’ordre prévu, répétitions permises. N’exécute rien.'),
+                  Tool(read_turn, takes_ctx=True, description='Relit prompt, answer ou operations d’une demande précédente par référence, sans perdre les corrections anciennes.'),
+                  Tool(list_earlier_turns, takes_ctx=True, description='Retrouve les demandes plus anciennes du fil courant, par 10 de la plus récente à la plus ancienne. Suite via next_offset. Détails via read_turn.'),
                   Tool(load_tools, takes_ctx=True, description='Active les schémas complets du catalogue:\n' + catalog),
                   Tool(read_tool_result, takes_ctx=True, description='Relit une portion d’un résultat volumineux par référence.')])
     agent = Agent(DecisionModel(model), name='planner_v3', deps_type=Dependencies, output_type=[str, DeferredToolRequests],
                   instructions=SYSTEM, tools=tools, event_stream_handler=stream_events, retries=2)
     @agent.output_validator
     async def require_resolved_decision(ctx, output):
-        if isinstance(output, str) and decision_pending(ctx.messages):
+        if isinstance(output, str) and decision_pending(ctx.messages) and not can_report_options(ctx.messages):
             from pydantic_ai import ModelRetry
             raise ModelRetry('Une décision reste requise par un outil. Utilise ask_question_custom; tu peux encore lire les disponibilités avant de la formuler.')
         return output

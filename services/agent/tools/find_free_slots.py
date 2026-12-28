@@ -13,6 +13,8 @@ from .commun import DAY_NAMES, DAY_START_MIN, DAY_END_MIN, _free_slots_from_inte
 
 NAME = "find_free_slots"
 DESCRIPTION = (
+    "Pour une activité sur place, passe place_id et min_duration_minutes. Chaque proposition recalcule "
+    "les trajets entrants et sortants, la préparation et la marge. "
     "Trouve les créneaux libres d'un jour (overnight-aware: un quart de nuit occupe "
     "la soirée, le travail de la veille occupe le matin), avec une durée minimum "
     "optionnelle. Appelle-le AVANT de déclarer un jour 'libre' ou de choisir un "
@@ -37,6 +39,7 @@ class Parametres(BaseModel):
     )
     reservation_type: Literal['activity', 'recurring'] = Field(default='activity',
         description="activity pour un événement ponctuel; recurring ajoute les trajets du nouveau bloc fixe.")
+    place_id: int | None = Field(None,ge=1,description="Lieu personnel confirmé de l’activité à insérer.")
     task_id: int | None = Field(default=None, description="Tâche existante à placer, pour tenir compte de son lieu.")
 
 
@@ -52,7 +55,7 @@ def execute(user: User, **kwargs) -> ToolResult:
             public="Je n'ai pas pu vérifier les créneaux libres : la date est invalide. Utilise le format AAAA-MM-JJ.")
 
     day_of_week = target_date.weekday()
-    min_duration = kwargs.get("min_duration_minutes", 30)
+    min_duration = kwargs.get("min_duration_minutes") or 30
 
     # Créneaux libres 7h-23h via la logique unique overnight-aware: un quart
     # de nuit (ex: 19h-07h) occupe bien la soirée, le débordement de la veille
@@ -81,16 +84,41 @@ def execute(user: User, **kwargs) -> ToolResult:
         now_min = ((now_local.hour * 60 + now_local.minute + 4) // 5) * 5
         intervals = [(max(s, now_min+before), e) for s, e in intervals if e > now_min+before]
 
+    venue = getattr(task, 'place', None)
+    if kwargs.get('place_id'):
+        from core.models import UserPlace
+        venue=UserPlace.objects.filter(user=user,pk=kwargs['place_id'],confirmed=True).first()
+        if not venue or task and task.place_id!=venue.pk:
+            return ToolResult(False,cause='invalid_place',message="Vérifie le lieu de cette activité.")
+    previews = {}
+    if venue and venue.confirmed:
+        from services.scheduling.journeys import available
+        intervals=available(user,target_date,constraints,venue,min_duration,
+                 max(now_min, DAY_START_MIN) if target_date==now_local.date() else DAY_START_MIN,
+                 DAY_END_MIN, previews=previews)
+        before=after=0
+        margins={}
     free = _free_slots_from_intervals(intervals, min_duration)
+    for slot in free:
+        if slot['start_time'] in previews:
+            trips = previews[slot['start_time']]
+            slot['journeys'] = trips
+            slot['travel_unverified'] = any(t['status'] == 'unknown' for t in trips)
 
     return ToolResult(
         success=True,
         data={
             "date": target_date.isoformat(),
-            "constraints": [c.as_dict() for c in constraints],
+            # The candidate replaces the old direct journey. Its two new
+            # legs belong to the slot, not to the current day's timetable.
+            "constraints": [c.as_dict() for c in constraints if not previews or
+                            c.policy != 'journey' or c.source.get('spillover')],
             "day_name": DAY_NAMES[day_of_week],
             "free_slots": free,
             "reservation_margins": {"before_minutes": before, "after_minutes": after},
+            "reservation_components": margins,
+            "reservation_check": {"date": target_date.isoformat(), "duration": min_duration,
+                                  "place_id": venue.pk if venue and venue.confirmed else None},
             "valid_for_date_only": True,
             "total_free_minutes": sum(s["duration_minutes"] for s in free),
         },

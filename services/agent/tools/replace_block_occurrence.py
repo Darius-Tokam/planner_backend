@@ -25,6 +25,7 @@ class Parametres(commun.ParametresOccurrence):
     replacement_title: str = Field(
         description="Titre de ce qui prend la place (ex: 'Examen').",
     )
+    place_id: int | None = Field(None,ge=1)
     start_time: str | None = Field(
         default=None,
         description="Heure de début du remplaçant (HH:MM). Par défaut celle du bloc remplacé.",
@@ -89,6 +90,7 @@ def execute(user: User, **kwargs) -> ToolResult:
         from . import harnais
         place = harnais.appeler(_m, user, {
             "title": remplacant,
+            **({"place_id": kwargs["place_id"]} if kwargs.get("place_id") else {}),
             "date": target_date.isoformat(),
             "start_time": debut,
             "end_time": fin,

@@ -96,7 +96,7 @@ MESSAGE_DEJA_TRANCHE = (
 )
 DEJA_FAIT = "Deja fait par le code ce tour."
 
-DESTRUCTIFS = {"delete_block", "clear_all_blocks", "delete_task", "cancel_scheduled_block",
+DESTRUCTIFS = {"replace_schedule", "delete_block", "clear_all_blocks", "delete_task", "cancel_scheduled_block",
               "manage_reminder", "manage_recurrence"}
 CREATEURS = {"create_block", "schedule_task_at", "create_task",
              "replace_block_occurrence", "resolve_document_entry",
@@ -294,6 +294,8 @@ def _cle_bornes(block_id, params: dict) -> str:
 def _cle_destructive(nom: str, params: dict):
     """Cle d'identite d'une action retenue, a partir de ses seuls arguments."""
     params = params or {}
+    if nom == "replace_schedule":
+        return dem.cle_demande(nom, params)
     if nom == "delete_block":
         bid = _entier(params.get("block_id"))
         return None if bid is None else dem.cle_demande("delete_block", {"block_id": bid})
@@ -344,7 +346,7 @@ def _bloc_de_demande(demande: dict):
 # demande.cible; a la moindre difference, rien ne s'execute.
 
 # Les champs d'etat compares. « date » n'en est pas: elle vient du message.
-_CHAMPS_CIBLE = ("titre", "jour", "debut", "fin", "block_type", "complete", "echeance",
+_CHAMPS_CIBLE = ("fingerprint", "titre", "jour", "debut", "fin", "block_type", "complete", "echeance",
                  "ids", "nombre", "evenements", "debut_serie", "fin_serie",
                  "statut", "frequence", "intervalle", "jours_semaine", "jour_du_mois")
 
@@ -414,6 +416,12 @@ def _cible_actuelle(user, demande: dict):
 
     outil = demande.get("outil")
     parametres = demande.get("parametres") or {}
+    if outil == "replace_schedule":
+        from services.agent.tools import replace_schedule
+        try:
+            return _cible_plan(user, parametres)
+        except replace_schedule.InvalidPlan:
+            return None
     if demande.get("motif") == "portee_jour" or outil in ("delete_block", "update_block",
                                                           "skip_block_occurrence"):
         bid = _bloc_de_demande(demande)
@@ -646,12 +654,25 @@ def _garde_changement(ctx: _Contexte, kwargs: dict):
                   actif=actif, type="choix")
 
 
+def _cible_plan(user, params):
+    from services.agent.tools import replace_schedule
+    plan = replace_schedule.prepare(user, params)
+    card = replace_schedule.card(user, params, plan)
+    return {"fingerprint": plan["fingerprint"], "titre": params["placements"][0]["title"],
+            "schedule_plan": card, "question": card["fallback"]}
+
+
 def _analyser(ctx: _Contexte, nom: str, kwargs: dict):
     """La garde destructive d'un appel, ou None. Une garde inactive sert
     seulement a reconnaitre ce que le code a deja fait ce tour."""
     from core.models import RecurringBlock, Reminder, RecurrenceSeries, Task
 
     user, texte = ctx.user, ctx.texte
+    if nom == "replace_schedule":
+        cible = _cible_plan(user, kwargs)
+        cle = _cle_destructive(nom, kwargs)
+        return _Garde("destructif", cle, {cle}, nom, kwargs, cible,
+                      _options_confirmer(nom, kwargs, cible))
     if nom == "delete_block":
         bid = _entier(kwargs.get("block_id"))
         if bid is None:
@@ -1114,24 +1135,26 @@ def _garde_optimisation(ctx: _Contexte, outil, kwargs: dict, garde: _Garde):
 
 # ----------------------------------------------------------- heure refusee
 
-def _creneaux(user, jour: date, duree: int, debut_min: int) -> list[tuple[int, int]]:
+def _creneaux(user, jour: date, duree: int, debut_min: int, *, place_id=None,
+              task_id=None, recurrent=False) -> list[tuple[int, int]]:
     """Deux ou trois vrais creneaux libres de la meme duree, les plus proches
     de l'heure demandee, dans la fenetre eveillee de find_free_slots."""
-    from services.agent.tools.commun import (DAY_END_MIN, DAY_START_MIN,
-                                               _free_slots_from_intervals)
-    from services.scheduling.placement import open_intervals
+    from services.agent.tools import find_free_slots
 
     if duree <= 0:
         return []
     maintenant = timezone.localtime()
     if jour < maintenant.date():
         return []
-    intervalles = open_intervals(user, jour, DAY_START_MIN, DAY_END_MIN)
-    if jour == maintenant.date():
-        now_min = ((maintenant.hour * 60 + maintenant.minute + 4) // 5) * 5
-        intervalles = [(max(s, now_min), e) for s, e in intervalles if e > now_min]
+    checked = find_free_slots.execute(user, date=jour.isoformat(), min_duration_minutes=duree,
+                                     place_id=place_id, task_id=task_id,
+                                     reservation_type="recurring" if recurrent else "activity")
+    if not checked.success:
+        return []
     departs: list[int] = []
-    for libre in _free_slots_from_intervals(intervalles, duree):
+    for libre in checked.data["free_slots"]:
+        if libre.get("travel_unverified"):
+            continue
         debut, fin = _minutes(libre["start_time"]), _minutes(libre["end_time"])
         for depart in (debut, fin - duree):
             if depart not in departs:
@@ -1154,13 +1177,27 @@ def _demande_heure_refusee(ctx: _Contexte, nom: str, kwargs: dict, titre: str,
         cible["recurrent"] = True
     if isinstance(avec, dict) and avec:
         cible["avec"] = dict(avec)
+    from core.models import ScheduledBlock, RecurringBlock
+    place_id, task_id = kwargs.get("place_id"), kwargs.get("task_id")
+    if not task_id and kwargs.get("scheduled_block_id"):
+        task_id = ScheduledBlock.objects.filter(user=ctx.user, pk=kwargs["scheduled_block_id"]).values_list(
+            "task_id", flat=True).first()
+    if not place_id and recurrent and kwargs.get("block_id"):
+        place_id = RecurringBlock.objects.filter(user=ctx.user, pk=kwargs["block_id"],
+            place__confirmed=True).values_list("place_id", flat=True).first()
+    if place_id:
+        cible["place_id"] = place_id
     options = []
-    for i, (s, e) in enumerate(_creneaux(ctx.user, jour, duree, _minutes(debut)), start=1):
+    slots = _creneaux(ctx.user, jour, duree, _minutes(debut), place_id=place_id,
+                      task_id=task_id, recurrent=recurrent)
+    for i, (s, e) in enumerate(slots, start=1):
         cible_option = {"titre": titre, "date": jour.isoformat(),
                         "jour": jour.weekday(), "debut": _fmt(s), "fin": _fmt(e)}
         if recurrent:
             cible_option["recurrent"] = True
         options.append({"id": f"creneau_{i}", "effet": None, "cible": cible_option})
+    if nom == "schedule_task_at" and not recurrent:
+        options.append({"id": "remplacer", "effet": None, "cible": dict(cible)})
     autre = {"titre": titre, "jour": jour.weekday(), "date": jour.isoformat()}
     if recurrent:
         autre["recurrent"] = True
@@ -2317,7 +2354,16 @@ def _executer_appel(ctx: _Contexte, outil, kwargs: dict, choix: dict | None = No
 
     if choix is None:
         try:
-            garde = _analyser(ctx, nom, kwargs)
+            if nom == "replace_schedule":
+                from services.agent.tools import replace_schedule
+                try:
+                    garde = _analyser(ctx, nom, kwargs)
+                except replace_schedule.InvalidPlan as exc:
+                    refus = ToolResult(False, cause="invalid_plan", message=str(exc), public=str(exc))
+                    _consigner(ctx, nom, kwargs, refus)
+                    return refus.to_string()
+            else:
+                garde = _analyser(ctx, nom, kwargs)
             if _deja_fait(ctx, nom, garde):
                 logger.info("Idempotence: %s deja fait par le code ce tour", nom)
                 return DEJA_FAIT
@@ -2345,6 +2391,14 @@ def _executer_appel(ctx: _Contexte, outil, kwargs: dict, choix: dict | None = No
             None)
         if existante is not None:
             return DEJA_FAIT
+
+    from services.agent.tools.mail import NAMES as MAIL_TOOLS
+    if (nom in OUTILS_DE_MUTATION or nom == 'send_notification') and any(
+            a.outil in MAIL_TOOLS for a in registre.actions):
+        refus = ToolResult(False, cause='mail_review_required',
+                           message='Confirme les changements de courriels depuis la carte Courriels.')
+        _consigner(ctx, nom, kwargs, refus)
+        return refus.to_string()
 
     # IDEMPOTENCE, sur les ECRITURES seulement. Observe en production le
     # 2026-08-27: un tour bloque a fait reessayer le client trois fois, et
@@ -2513,6 +2567,10 @@ def _executer_appel(ctx: _Contexte, outil, kwargs: dict, choix: dict | None = No
                 raise TimeoutError('Tour expire avant execution')
             if nom in OUTILS_DE_MUTATION:
                 with transaction.atomic():
+                    if nom == "replace_schedule":
+                        valides['_approved_fingerprint'] = ((choix or {}).get('cible') or {}).get('fingerprint')
+                        if choix and ctx.tap and ctx.tap.get('demande') == choix.get('cle'):
+                            valides['_shifts'] = ctx.tap.get('shifts')
                     if nom == "cancel_scheduled_block":
                         # Identités liées à la puce confirmée et revérifiée par le serveur.
                         valides['_approved_heads'] = ((choix or {}).get('cible') or {}).get('ids', [])
@@ -2676,12 +2734,13 @@ def borner_resultat_modele(resultat: str, maximum: int = 12000) -> str:
 # apparaitre dans un echantillon retrospectif. Les autres passent derriere
 # chercher_outils, qui rend leur schema a la demande.
 OUTILS_EXPOSES = frozenset({
+    "list_mail_connections", "list_mail_proposals", "search_mail",
     # lectures du quotidien
-    "get_today_schedule", "get_week_schedule", "find_free_slots",
+    "get_today_schedule", "get_week_schedule", "find_free_slots", "search_places", "estimate_trip",
     "list_tasks", "list_blocks",
     # ecritures du quotidien
     "create_block", "update_block", "schedule_task_at",
-    "skip_block_occurrence", "replace_block_occurrence",
+    "skip_block_occurrence", "replace_block_occurrence", "replace_schedule",
     "cancel_scheduled_block", "delete_block", "create_task", "complete_task",
     "delete_task",
     # questions posees par le modele, relayees par le code
@@ -2750,12 +2809,13 @@ DESCRIPTIONS_V2 = {
     # n'a pas le droit de recopier le contexte, privait « montre-moi ma
     # journee » de tout chemin et servait un repli « je n'ai pas compris ».
     "get_today_schedule": (
+        "Lis aussi agenda (tâches et rappels) pour identifier une cible par heure. "
         "Lit le planning EFFECTIF d'UN jour (blocs recurrents aux heures "
         "PLACEES, occurrences annulees exclues, taches planifiees, creneaux "
         "libres; parametre date AAAA-MM-JJ, defaut = aujourd'hui). "
         "APPELLE-LE des que la personne DEMANDE a voir une journee, "
         "aujourd'hui comprise: le systeme affiche la liste au-dessus de ta "
-        "reponse et tu ne la recris jamais. N'appelle cette lecture QUE si la "
+        "reponse et tu ne la recris jamais. Pour une consultation simple, ne lis QUE si la "
         "personne DEMANDE a voir. Un message qui n'exprime aucune demande n'en "
         "est pas une, quels que soient ses mots: aucune lecture, une phrase et "
         "rien d'autre. "
@@ -2786,6 +2846,7 @@ COMPLEMENTS_V2 = {
         "seul geste."
     ),
     "schedule_task_at": (
+        "Pour remplacer plusieurs créneaux ou une tâche planifiée, utilise replace_schedule. "
         "Si l'evenement PREND LA PLACE de l'occurrence d'un bloc recurrent ce "
         "jour-la, n'utilise pas cet outil seul: replace_block_occurrence libere le "
         "creneau ET place l'evenement en un seul geste, dans le bon ordre."
@@ -3052,14 +3113,18 @@ def _resume_sans_effet(demande: dict, option: str) -> str:
         return ("REFUSE PAR L'UTILISATEUR: optimize_week apply, montre la proposition "
                 "sans l'appliquer (apply=false)")
     if motif == "heure_refusee":
+        lieu = f", place_id={cible['place_id']}" if cible.get("place_id") else ""
+        if option == "remplacer":
+            return (f"Prépare replace_schedule pour {titre} le {cible.get('date')} de "
+                    f"{cible.get('debut')} à {cible.get('fin')}{lieu}, on_conflict=release. Attends la confirmation.")
         if option.startswith("creneau_"):
             jour = cible_option.get("jour", cible.get("jour"))
             if (cible_option.get("recurrent") or cible.get("recurrent")) \
                     and isinstance(jour, int) and 0 <= jour <= 6:
                 return (f"CHOISI PAR L'UTILISATEUR: {titre} les {_NOMS_JOURS[jour]}s "
-                        f"(bloc recurrent) de {cible_option.get('debut')} a {cible_option.get('fin')}")
+                        f"(bloc recurrent) de {cible_option.get('debut')} a {cible_option.get('fin')}{lieu}")
             return (f"CHOISI PAR L'UTILISATEUR: {titre} le {cible_option.get('date')} "
-                    f"de {cible_option.get('debut')} a {cible_option.get('fin')}")
+                    f"de {cible_option.get('debut')} a {cible_option.get('fin')}{lieu}")
         return f"CHOISI PAR L'UTILISATEUR: un autre jour pour {titre}"
     if motif == "chevauchement":
         if option == "autre_heure":

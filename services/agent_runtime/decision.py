@@ -33,6 +33,36 @@ def decision_pending(messages):
     return bool(pending_decisions(messages))
 
 
+def can_report_options(messages, pending=None):
+    """Allow an answer about checked alternatives. Never release a write lock."""
+    pending = pending_decisions(messages) if pending is None else pending
+    if not pending:
+        return False
+    conflicts, checked = {}, set()
+    for message in messages:
+        for part in message.parts:
+            if isinstance(part, UserPromptPart):
+                conflicts.clear()
+                checked.clear()
+            if not isinstance(part, ToolReturnPart) or not isinstance(part.content, dict):
+                continue
+            result = part.content
+            data = result.get('data')
+            if not isinstance(data, dict):
+                continue
+            key = result.get('operation_id') or part.tool_call_id
+            spec = data.get('reservation_check')
+            if not isinstance(spec, dict) or not spec.get('date') or not spec.get('duration'):
+                continue
+            if (key in pending and result.get('cause') == 'planning_conflict'
+                    and data.get('mutated') is False):
+                conflicts[key] = spec
+            elif (part.tool_name == 'find_free_slots' and result.get('success')
+                  and isinstance(data.get('free_slots'), list)):
+                checked.update(k for k, requested in conflicts.items() if requested == spec)
+    return set(pending) == checked
+
+
 def open_decisions(run):
     """Run lock held by caller. Include earlier operations in the same model response."""
     unresolved = {str(pk): policy.TOOL_SCOPE.get(name, 'all')
@@ -99,11 +129,13 @@ class DecisionModel(WrapperModel):
         available = [tool for tool in parameters.function_tools
                      if not any(policy.touches(tool.name, {}, scope) for scope in pending.values())]
         settings = dict(settings or {})
-        if self.system == 'deepseek':
+        report = can_report_options(messages, pending)
+        if self.system == 'deepseek' and not report:
             # DeepSeek only supports required tool choice without thinking.
             settings['extra_body'] = {**settings.get('extra_body', {}), 'thinking': {'type': 'disabled'}}
             settings['extra_body'].pop('reasoning_effort', None)
-        return settings, replace(parameters, allow_text_output=False, function_tools=available)
+        return settings, replace(parameters, allow_text_output=report and parameters.allow_text_output,
+                                 function_tools=available)
 
     @asynccontextmanager
     async def request_stream(self, messages, model_settings, model_request_parameters, run_context=None):

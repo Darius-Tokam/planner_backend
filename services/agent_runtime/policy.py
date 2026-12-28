@@ -21,7 +21,7 @@ TARGETS = {'task_id': Task, 'block_id': RecurringBlock, 'goal_id': Goal,
 SCOPES = {
     'calendar': {'create_block', 'update_block', 'delete_block', 'clear_all_blocks',
                  'schedule_task_at', 'cancel_scheduled_block', 'skip_block_occurrence',
-                 'restore_block_occurrence', 'replace_block_occurrence', 'organize_day',
+                 'restore_block_occurrence', 'replace_block_occurrence', 'replace_schedule', 'organize_day',
                  'optimize_week', 'import_document', 'resolve_document_entry'},
     'tasks': {'create_task', 'update_task', 'complete_task', 'delete_task'},
     'goals': {'create_goal', 'update_goal'},
@@ -48,12 +48,12 @@ def touches(name, args, scope):
         return True
     # These actions can also change an existing reservation or a linked task.
     return (scope == 'calendar' and name in {'delete_task', 'manage_recurrence'}
-            or scope == 'tasks' and name in {'schedule_task_at', 'cancel_scheduled_block', 'manage_recurrence'})
+            or scope == 'tasks' and name in {'schedule_task_at', 'replace_schedule', 'cancel_scheduled_block', 'manage_recurrence'})
 
 
 # Every v3 risk decision, including the approval to send outside Planner, lives here.
 CONFIRM_ALWAYS = frozenset({'delete_task', 'delete_block', 'clear_all_blocks',
-                            'cancel_scheduled_block', 'skip_block_occurrence', 'send_notification'})
+                            'cancel_scheduled_block', 'skip_block_occurrence', 'replace_schedule', 'send_notification'})
 PLANS = {'organize_day': 'date', 'optimize_week': 'start_date'}
 
 
@@ -101,6 +101,9 @@ def plan_snapshot(user, name, args, prepared):
 
 def snapshot(user, name, args, *, prepared=None):
     """Fingerprint the affected set, recomputed under the same locks on approval."""
+    if name == 'replace_schedule':
+        from services.agent.tools.replace_schedule import prepare
+        return prepare(user, args, lock=True)
     if name in PLANS and args.get('apply'):
         return plan_snapshot(user, name, args, prepared)
     rows = {}

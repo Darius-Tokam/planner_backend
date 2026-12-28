@@ -29,6 +29,7 @@ def _fingerprint(request):
         'conversation_id': request.data.get('conversation_id', ''),
         'tap_demande': request.data.get('tap_demande', ''),
         'tap_option': request.data.get('tap_option', ''),
+        **({'tap_shifts': request.data['tap_shifts']} if 'tap_shifts' in request.data else {}),
         'question_answer': request.data.get('question_answer', ''),
         'attachment': file_data,
     }

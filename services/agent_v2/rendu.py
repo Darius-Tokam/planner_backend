@@ -481,6 +481,8 @@ class _Narrateur:
                 dow = _dow(c.get("day_name"))
             acc["creneaux"].add((dow, _txt(c.get("start_time")) or _txt(p.get("start_time")),
                                  _txt(c.get("end_time")) or _txt(p.get("end_time"))))
+            if d.get("reservation_components"):
+                acc["travel"] = d["reservation_components"]
             borne = _dict(d.get("borne_auto")).get("end_date")
             if borne:
                 acc["borne"] = borne
@@ -497,6 +499,7 @@ class _Narrateur:
             jusqua = date_courte(acc["borne"], self.auj)
             jusqua = f"jusqu'à {jusqua}" if jusqua in _RELATIFS.values() else f"jusqu'au {jusqua}"
             texte = texte[:-1] + f", cette semaine seulement ({jusqua})."
+        texte += _travel_note(acc.get("travel"))
         return _Fait(texte, "bloc_ajoute", acc["titre"], max(1, len(creneaux)))
 
     def _ok_schedule_task_at(self, a, d, p):
@@ -512,7 +515,7 @@ class _Narrateur:
             texte += f" de {plage(debut, fin)}"
             if sb.get("overnight"):
                 texte += " (fin le lendemain)"
-        self.ajouter_fait(_Fait(texte + ".", "evenement_planifie", titre))
+        self.ajouter_fait(_Fait(texte + "." + _travel_note(sb.get("reservation_components")), "evenement_planifie", titre))
 
     def _ok_update_block(self, a, d, p):
         b = _dict(d.get("block"))
@@ -580,6 +583,16 @@ class _Narrateur:
         if jour_date is not None:
             texte += f", les autres {JOURS[jour_date.weekday()]}s restent"
         self.ajouter_fait(_Fait(texte + ".", "occurrence_sautee", titre))
+
+    def _ok_replace_schedule(self, a, d, p):
+        for item in d["placed"]:
+            self._ok_schedule_task_at(a, {"scheduled_block": item}, item)
+        for shifted in d.get("shifted", []):
+            self._ok_schedule_task_at(a, {"scheduled_block": shifted}, shifted)
+        for old in d["released"]:
+            texte = f"Créneau libéré le {old['date']} pour {old['title']}"
+            suite = "La tâche reste à faire." if old["action"] == "release" else "La série reste en place."
+            self.ajouter_fait(_Fait(f"{texte}. {suite}", "creneau_libere", old["title"]))
 
     def _ok_replace_block_occurrence(self, a, d, p):
         """Un seul geste, une seule ligne: ce qui prend la place, et ce qui reste."""
@@ -834,6 +847,8 @@ class _Narrateur:
                 g["jours"].append(dow)
         for g in groupes.values():
             self.ajouter_refus(self._phrase_saut(g))
+        if not ignorer_chevauchement and (buffers := _transport_conflicts(d)):
+            self.ajouter_refus(f"Temps réservé ({buffers}).")
 
     def _phrase_saut(self, g) -> str:
         titre = g["titre"] or "ce créneau"
@@ -903,6 +918,10 @@ class _Narrateur:
                 texte += f" {quand}"
             if _hm(p.get("start_time")) and _hm(p.get("end_time")):
                 texte += f" de {plage(p['start_time'], p['end_time'])}"
+            buffers = _transport_conflicts(d)
+            if buffers:
+                self.ajouter_refus(texte + ". Temps réservé (" + buffers + ").")
+                return
             if c.get("sommeil"):
                 texte += " : ça tombe pendant ton sommeil"
             elif _txt(c.get("titre")):
@@ -1061,6 +1080,10 @@ class _Narrateur:
             moment = f"{moment} {date_courte(cible['date'], self.auj)}".strip()
         elif _dow(cible.get("jour")) is not None:
             moment = f"{moment} le {jour(cible['jour'])}".strip()
+        buffers = _transport_conflicts(d)
+        if buffers:
+            self.ajouter_refus(f"{moment}, le créneau chevauche une plage réservée ({buffers}).")
+            return
         occupant, sommeil = _occupant(d, debut)
         if sommeil:
             raison = "c'est pendant ton sommeil"
@@ -1506,8 +1529,56 @@ def rendre_faits(registre: Registre, aujourdhui: date | None = None,
 _RE_BLOC_TEXTE = re.compile(r"^(.*)\s\((\d{1,2}:\d{2})-(\d{1,2}:\d{2})\)$")
 
 
+def _travel_note(parts):
+    if not parts or not parts.get("travel"):
+        return ""
+    source = "profil" if parts["policy"] == "profile_transport" else "lieu"
+    text = f" Trajet du {source} inclus, {parts['travel']} min à l’aller et au retour."
+    if parts.get("prep") or parts.get("margin"):
+        text += f" Préparation {parts.get('prep', 0)} min, marge {parts.get('margin', 0)} min."
+    return text
+
+
+def _transport_conflicts(data):
+    pieces = []
+    for hit in _dicts(data.get("conflicts")):
+        for c in (hit, _dict(hit.get("requested_constraint"))):
+            if c.get("kind") not in ("transport", "preparation", "safety_margin"):
+                continue
+            from services.scheduling.constraints import describe_data
+            pieces.append(describe_data(c))
+    return " · ".join(dict.fromkeys(pieces))
+
+
+def _items_agenda(data):
+    for c in _dicts(data.get("constraints") or data.get("reserved_margins")):
+        if c.get("kind") not in ("transport", "preparation", "safety_margin"):
+            continue
+        label = {"transport": "Trajet retour" if c.get("direction") == "after" else "Trajet aller",
+                 "preparation": "Préparation", "safety_margin": "Marge de sécurité"}[c["kind"]]
+        source = "lieu" if c["kind"] == "transport" and c.get("policy") == "place" else "profil"
+        trip = c["source"].get("journey")
+        if trip and c["kind"]=="transport":
+            label = f"{trip['origin']} → {trip['destination']} · {trip['minutes']} min"
+            source = trip['provider']
+        yield {"titre": f"{label} · {c['source']['title']} ({source})",
+               "debut": c["start_time"], "fin": c["end_time"], "sommeil": False}
+    for entry in _dicts(data.get("agenda")):
+        title = _txt(entry.get("title"))
+        if entry.get("type") == "reminder":
+            label = f"Rappel à {heure(entry['due_at'])} · {title}"
+        else:
+            label = f"Tâche · {title}"
+            due, alert = entry.get("deadline"), entry.get("alert_at")
+            if due:
+                label += f" (échéance à {heure(due)})"
+            if alert and alert != due:
+                label += f" (alerte à {heure(alert)})"
+        yield {"titre": label, "debut": None, "fin": None, "sommeil": False}
+
+
 def _items_semaine(jour_data: dict) -> list[dict]:
-    items = []
+    items = list(_items_agenda(jour_data))
     detail = _dicts(jour_data.get("detail"))
     if detail:
         for b in detail:
@@ -1664,6 +1735,7 @@ def _lecture_journee(d: dict, auj: date, montrer: frozenset = frozenset()) -> st
         if _ressemble_sommeil(titre, b.get("block_type")) and _plat(titre) not in montrer:
             continue
         items.append({"titre": titre, "debut": b.get("start_time"), "fin": b.get("end_time")})
+    items.extend(_items_agenda(d))
     corps = "\n".join(_ligne_item(i) for i in sorted(items, key=_ordre)) or "Rien de prévu."
     texte = f"{tete}\n{corps}"
     if "free_slots" in d:
@@ -1682,9 +1754,10 @@ def _lecture_journee(d: dict, auj: date, montrer: frozenset = frozenset()) -> st
 def _lecture_creneaux(d: dict, auj: date) -> str:
     quand = date_courte(d.get("date"), auj) if _date(d.get("date")) else ""
     libre = _libre(d.get("free_slots"))
-    if libre:
-        return f"Libre {quand} : {libre}".replace("  ", " ")
-    return f"Aucun créneau libre {_quand(d.get('date'), auj)}.".replace(" .", ".")
+    text = (f"Libre {quand} : {libre}" if libre else
+            f"Aucun créneau libre {_quand(d.get('date'), auj)}.").replace("  ", " ")
+    text += _travel_note(d.get("reservation_components"))
+    return "\n".join([text, *(_ligne_item(i) for i in _items_agenda(d))])
 
 
 def _lecture_taches(d: dict, auj: date, criteres: dict | None = None) -> str:
@@ -1893,12 +1966,15 @@ def _objet_destructif(demande, auj) -> str:
 
 
 def _question_destructif(demandes, auj):
+    plans = [d["cible"]["question"] for d in demandes if d.get("outil") == "replace_schedule"]
     objets = []
     for d in demandes:
+        if d.get("outil") == "replace_schedule":
+            continue
         o = _objet_destructif(d, auj)
         if o not in objets:
             objets.append(o)
-    question = f"Tu veux vraiment {_liste(objets)} ?"
+    question = "\n".join(plans + ([f"Tu veux vraiment {_liste(objets)} ?"] if objets else []))
     chips = [
         _chip("Oui, confirme", "Oui, je confirme.", "confirmer"),
         _chip("Non, garde tout", "Non, ne change rien.", "annuler"),
@@ -1941,6 +2017,9 @@ def _question_heure_refusee(demandes, auj):
                 continue
             valeurs.add(valeur)
             chips.append(_chip(etiquette, valeur, ident))
+    if "remplacer" in (_ids_options(demandes) or set()):
+        question = "Garder cet horaire et préparer le remplacement, ou choisir un autre créneau ?"
+        chips.insert(0, _chip("Préparer le remplacement", "Remplace les créneaux en conflit.", "remplacer"))
     if autre_jour:
         chips.append(_chip("Un autre jour", "Je préfère un autre jour.", "autre_jour"))
     return question, chips

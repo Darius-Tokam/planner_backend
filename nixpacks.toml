@@ -1,2 +1,5 @@
 [phases.setup]
 aptPkgs = ['...', 'antiword']
+
+[phases.build]
+cmds = ['...', 'python services/fetch_sts.py']

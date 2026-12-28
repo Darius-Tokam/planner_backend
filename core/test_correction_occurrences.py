@@ -136,6 +136,7 @@ class DatedOptimizationTests(TestCase):
         self.assertEqual(second.data["placed"][0]["title"], "Natation")
 
     def test_confirmation_does_not_add_new_transport_margins_to_soft_blocks(self):
+        self.user.profile.use_fixed_transport = True
         self.user.profile.transport_time_minutes = 30
         self.user.profile.save(update_fields=["transport_time_minutes"])
         self.assertTrue(self.apply().success)
