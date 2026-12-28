@@ -60,6 +60,10 @@ def public_card(result):
         data = result.get('data') or {}
         if data.get('attribution') or data.get('provider') == 'OSRM · OpenStreetMap':
             card['osm'] = True
+        if result.get('success') and all(k in data for k in ('leave_at', 'arrive_at', 'minutes')):
+            # Exact route facts only. Never send coordinates, private place names or tool arguments.
+            card['trip'] = {k: data[k] for k in ('leave_at', 'arrive_at', 'minutes', 'metres',
+                            'mode', 'traffic', 'city_centres') if k in data}
     if result.get('tool') in MAIL_TOOLS and (result.get('data') or {}).get('mail_card'):
         card['mail_card'] = result['data']['mail_card']
     receipt = result.get('receipt') or {}
@@ -115,7 +119,7 @@ def history_metadata(run, error=None):
         if 'mail_card' in public:
             mail = {'mail_card': public['mail_card']}
         receipt = result.get('receipt') or {}
-        if not receipt and result.get('success') is not False and not public.get('osm'):
+        if not receipt and result.get('success') is not False and not public.get('osm') and not public.get('trip'):
             continue
         cards[str(pk)] = {**public, 'operation_id': str(pk)}
     return {'runtime_receipts': cards, 'runtime_error': error, 'activation_notifications': activation,

@@ -62,8 +62,8 @@ Ne demande pas de date de fin. Si elle fixe plutôt une arrivée à respecter, p
 Sans heure indiquée, commence par ask_question_custom, jamais par une estimation à une heure
 arbitraire. Une date seule, une disponibilité ou « réserve » ne te laisse pas choisir l'heure.
 Utilise un seul champ time, departure OU arrival, jamais les deux ni time_range pour le trajet.
-Calcule l’autre borne avec estimate_trip. Indique distance, durée et heure estimées, les centres
-de villes utilisés et l’absence de trafic en direct si applicable. N'invente ni origine ni retour.
+Calcule l’autre borne avec estimate_trip. Réponds à la demande avec les lieux et l’heure utile.
+La carte affiche la durée et la distance. N'invente ni origine ni retour.
 Sans calcul possible, explique la limite dans le formulaire. Demande l’heure de départ si elle manque,
 sans sélecteur départ/arrivée ni lieu inutilisable. Une durée approximative peut être fournie en option.
 Ne demande pas l’heure de fin. Aucun créneau de durée inventée.

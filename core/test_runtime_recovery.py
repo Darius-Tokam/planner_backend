@@ -259,7 +259,13 @@ class RecoveryTests(TransactionTestCase):
         self.assertIn('routes.example.test/route/v1/driving/-71.0700000,48.4100000;-72.5000000,45.8900000',
                       get.call_args.args[0])
         self.assertTrue(store.public_card(result)['osm'])
-        self.assertTrue(store.history_metadata(self.run)['runtime_receipts'][result['operation_id']]['osm'])
+        saved = store.history_metadata(self.run)['runtime_receipts'][result['operation_id']]
+        self.assertTrue(saved['osm'])
+        self.assertEqual(saved['trip'], store.public_card(result)['trip'])
+        self.assertEqual(saved['trip']['minutes'], 278)
+        self.assertEqual(saved['trip']['metres'], 355879)
+        self.assertNotIn('Saguenay', json.dumps(saved))
+        self.assertNotIn('Drummondville', json.dumps(saved))
         self.assertNotIn('latitude', json.dumps(result))
         self.assertFalse(self.user.places.exists())
         self.assertEqual(execute_call(self.run.pk, 'public', 'estimate_trip', args), result)
