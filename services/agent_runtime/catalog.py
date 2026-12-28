@@ -22,7 +22,9 @@ DESCRIPTIONS = {
         'Reprends toutes les valeurs déjà connues, même un titre générique. '
         'Un horaire explicite en conflit exige un nouveau choix, jamais un déplacement silencieux. '
         'Aucune question facultative ni reconfirmation d’une valeur explicite encore valide. '
-        'text: libre. choice: 2 à 4 choix exhaustifs. form: seulement les champs indispensables manquants, '
+        'text: libre. choice: 2 à 4 choix exhaustifs. form: indique target_tool et utilise comme id les vrais '
+        'paramètres manquants du schéma, ou time_range pour start_time et end_time. Jamais de clé interne. '
+        'Pour une question générale sans outil cible, scope all. Utilise choice '
         'ou radio avec allow_other. Une réponse '
         'reprend exactement cet appel. Les confirmations sont créées par l’outil métier.'),
     'send_notification': ('Prépare un envoi immédiat à tes appareils abonnés. Le serveur affiche le contenu '

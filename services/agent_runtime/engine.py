@@ -13,10 +13,12 @@ from pydantic_ai.tools import Tool
 
 from core.models import AgentOperation
 from .catalog import TOOL_MAP, description_for
+from .capabilities import available
 from . import policy, store
 from .prompts import SYSTEM
 from .tools import execute_call, schema_for, failure
-from .decision import DecisionModel, decision_pending, waits_for_question, can_report_options
+from .decision import (DecisionModel, decision_pending, waits_for_question, can_report_options,
+                       repair_targets, previous_effect)
 
 CORE_TOOLS = frozenset({
     'list_mail_connections', 'list_mail_proposals', 'search_mail', 'search_mail_sources',
@@ -36,6 +38,7 @@ class Dependencies:
     enabled: set = field(default_factory=lambda: set(CORE_TOOLS))
     request_key: str = ''
     attempt_id: str = ''
+    capabilities: dict = field(default_factory=dict)
 
 
 def compact_result(result):
@@ -45,7 +48,7 @@ def compact_result(result):
         return result
     data = result.get('data') or {}
     compact = {k: result[k] for k in ('operation_id', 'tool', 'success', 'cause', 'issue',
-               'requires_user_decision', 'notification_activation_required') if k in result}
+               'requires_user_decision', 'notification_activation_required', 'outcome') if k in result}
     if result.get('receipt'):
         receipt = result['receipt']
         compact['receipt'] = {k: receipt[k] for k in ('statut', 'source', 'summary') if k in receipt}
@@ -181,6 +184,9 @@ def durable_read_result(*args):
 
 async def stream_events(ctx, stream):
     deps = ctx.deps
+    # Never publish a rejected draft while the protocol is asking for a tool.
+    # Normal answers continue streaming token by token.
+    repairing = bool(repair_targets(ctx.messages))
     prefix = deps.request_key or f'{deps.invocation_id}:{ctx.run_step}'
     texts, published, last = {}, {}, 0.0
 
@@ -197,6 +203,8 @@ async def stream_events(ctx, stream):
         published[index], last = text, now
 
     async for event in stream:
+        if repairing:
+            continue
         if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
             texts[event.index] = event.part.content
             await publish(event.index, force=True)
@@ -215,6 +223,12 @@ def build_agent(model, *, durable=False):
 
         def make_tool(tool_name):
             async def invoke(ctx, **arguments):
+                if tool_name in policy.EFFECTS:
+                    repair = repair_targets(ctx.messages)
+                    if repair and tool_name not in repair:
+                        return failure('repair_pending', 'Termine la correction avant une autre modification.')
+                    if repair and (prior := previous_effect(ctx.messages, tool_name, arguments)):
+                        return {**prior, 'already_processed': True}
                 if waits_for_question(ctx.messages, tool_name, arguments):
                     return failure('clarification_pending', 'Attends la réponse à la question liée à cette action.')
                 fn = durable_tool if ctx.deps.durable else execute_call
@@ -225,6 +239,8 @@ def build_agent(model, *, durable=False):
             return invoke
 
         async def prepare(ctx, definition):
+            if not available(definition.name, ctx.deps.capabilities):
+                return None
             # Rebuild discovery from the persisted protocol too: a DBOS replay
             # may return a cached load_tools result without executing its body.
             enabled = set(ctx.deps.enabled)
@@ -246,8 +262,9 @@ def build_agent(model, *, durable=False):
         allowed = set(TOOL_MAP) - policy.EXCLUDED
         if len(names) > 12 or any(name not in allowed for name in names):
             return failure('invalid_tool_names', 'Choisis des noms dans le catalogue.', {'names': sorted(allowed)})
-        ctx.deps.enabled.update(names)
-        return {'available_next_request': names}
+        ready = [name for name in names if available(name, ctx.deps.capabilities)]
+        ctx.deps.enabled.update(ready)
+        return {'available_next_request': ready, 'unavailable': [n for n in names if n not in ready]}
 
     async def read_tool_result(ctx, operation_id: str, path: list[str] = [], offset: int = 0, limit: int = 20, section: str = 'data'):
         if not 0 <= offset or not 1 <= limit <= 4000 or len(path) > 8:
@@ -267,6 +284,9 @@ def build_agent(model, *, durable=False):
 
     async def plan_steps(ctx, tools: list[str]):
         from .progress import plan
+        blocked = [name for name in tools if not available(name, ctx.deps.capabilities)]
+        if blocked:
+            return failure('capability_unavailable', 'Adapte le plan aux capacités disponibles.', {'tools': blocked})
         fn = durable_plan if ctx.deps.durable else plan
         return await sync_to_async(fn)(ctx.deps.run_id, tools)
 
@@ -279,6 +299,9 @@ def build_agent(model, *, durable=False):
                   instructions=SYSTEM, tools=tools, event_stream_handler=stream_events, retries=2)
     @agent.output_validator
     async def require_resolved_decision(ctx, output):
+        if isinstance(output, str) and repair_targets(ctx.messages):
+            from pydantic_ai import ModelRetry
+            raise ModelRetry('Corrige l’appel refusé avant exécution ou demande la précision indispensable avec ask_question_custom.')
         if isinstance(output, str) and decision_pending(ctx.messages) and not can_report_options(ctx.messages):
             from pydantic_ai import ModelRetry
             raise ModelRetry('Une décision reste requise par un outil. Utilise ask_question_custom; tu peux encore lire les disponibilités avant de la formuler.')

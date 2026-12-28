@@ -92,6 +92,9 @@ def commit_operation(run_id, call_id, tool, arguments, execute):
             result = {'success': False, 'data': {}, 'issue': 'echec', 'cause': cause,
                       'message': 'L’outil a échoué. Ses écritures ont été annulées.'}
         result = {**result, 'operation_id': str(operation.pk), 'tool_call_id': call_id, 'tool': tool}
+        from .capabilities import read_outcome
+        if outcome := read_outcome(tool, result):
+            result['outcome'] = outcome
         operation.result = result
         operation.save(update_fields=['result'])
         emit(run.pk, 'tool_result', public_card(result), key=f'operation:{operation.pk}')

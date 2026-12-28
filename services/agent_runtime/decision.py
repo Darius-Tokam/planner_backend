@@ -119,17 +119,82 @@ def check_progress(messages):
         raise NoProgress(last[0], last[2])
 
 
+def repair_targets(messages):
+    """At most two repair rounds per turn, reconstructed across checkpoints.
+
+    Only explicit pre-execution rejections qualify. A completed tool, a refusal,
+    an uncertain receipt or an empty lookup never authorizes an automatic replay.
+    """
+    rounds, targets = 0, set()
+    for message in messages:
+        # A model step spent on a lookup also consumes a repair round. A
+        # missing dependency must not trap the model in forced-tool mode.
+        if targets and any(isinstance(part, ToolReturnPart) for part in message.parts):
+            rounds += 1
+        rejected = set()
+        for part in message.parts:
+            if isinstance(part, UserPromptPart):
+                rounds, targets = 0, set()
+            elif isinstance(part, ToolReturnPart) and isinstance(part.content, dict):
+                result = part.content
+                repair = result.get('repair')
+                if (isinstance(repair, dict) and repair.get('tool') == part.tool_name
+                        and repair.get('executed') is False and result.get('success') is False
+                        and not result.get('operation_id') and not result.get('receipt')):
+                    rejected.add(part.tool_name)
+                elif part.tool_name == 'ask_question_custom' and result.get('success'):
+                    targets.clear()
+                elif result.get('outcome') in ('empty', 'unavailable') or result.get('cause') == 'capability_unavailable':
+                    targets.clear()
+                elif part.tool_name in targets:
+                    targets.discard(part.tool_name)
+        if rejected:
+            targets.update(rejected)
+    return targets if rounds < 2 else set()
+
+
+def previous_effect(messages, name, arguments):
+    """A repair must not replay a matching completed or uncertain action in this turn."""
+    matches = set()
+    def public_args(values):
+        return {key: value for key, value in values.items() if key not in ('depends_on', 'confirm')}
+    for message in messages:
+        for part in message.parts:
+            if isinstance(part, UserPromptPart):
+                matches.clear()
+            elif isinstance(part, ToolCallPart) and part.tool_name == name:
+                try:
+                    previous = part.args_as_dict()
+                except (ValueError, TypeError, AssertionError):
+                    continue
+                if isinstance(previous, dict) and public_args(previous) == public_args(arguments):
+                    matches.add(part.tool_call_id)
+    for message in reversed(messages):
+        for part in reversed(message.parts):
+            if isinstance(part, UserPromptPart):
+                return None
+            if (isinstance(part, ToolReturnPart) and part.tool_name == name
+                    and part.tool_call_id in matches and isinstance(part.content, dict)):
+                result = part.content
+                if result.get('operation_id') and (result.get('success') or result.get('issue') == 'effet_a_verifier'
+                        or (result.get('receipt') or {}).get('statut') in {'partiel', 'a_verifier', 'contradictoire'}):
+                    return result
+    return None
+
+
 class DecisionModel(WrapperModel):
     def parameters(self, messages, settings, parameters):
         check_progress(messages)
         pending = pending_decisions(messages)
-        if not pending:
+        repair = repair_targets(messages)
+        if not pending and not repair:
             return settings, parameters
         # Offering tools is a hint. The executor checks again before every effect.
         available = [tool for tool in parameters.function_tools
-                     if not any(policy.touches(tool.name, {}, scope) for scope in pending.values())]
+                     if (not repair or tool.name not in policy.EFFECTS or tool.name in repair)
+                     and not any(policy.touches(tool.name, {}, scope) for scope in pending.values())]
         settings = dict(settings or {})
-        report = can_report_options(messages, pending)
+        report = not repair and can_report_options(messages, pending)
         if self.system == 'deepseek' and not report:
             # DeepSeek only supports required tool choice without thinking.
             settings['extra_body'] = {**settings.get('extra_body', {}), 'thinking': {'type': 'disabled'}}

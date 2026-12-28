@@ -1,6 +1,7 @@
 """Public progress is derived from tool calls. The model can only propose a plan."""
 from . import policy, store
 from .catalog import TOOL_MAP, EXCLUDED
+from .capabilities import read_outcome
 
 
 VISIBLE = set(TOOL_MAP) - EXCLUDED - {'ask_question_custom', 'read_planning_skill'}
@@ -36,6 +37,8 @@ def outcome(result):
         state = 'partial'
     elif status in ('a_verifier', 'contradictoire') or result.get('issue') == 'effet_a_verifier':
         state = 'unverified'
+    elif read_state := read_outcome(name, result):
+        state = read_state
     elif result.get('success') is not True:
         state = 'failed'
     elif status == 'sans_mutation':
@@ -60,6 +63,7 @@ def history(run):
             item = data if kind == 'step' else data.get('step')
             if item:
                 steps[item['id']] = item
-    if max(len(tools), len(steps)) < 2:
+    if max(len(tools), len(steps)) < 2 and not any(
+            item['state'] in ('empty', 'unavailable', 'failed', 'partial', 'unverified', 'rejected') for item in steps.values()):
         return {}
     return {'runtime_progress': {'tools': tools, 'steps': list(steps.values())}}

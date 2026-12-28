@@ -62,6 +62,7 @@ def configure_agent(model=None):
 
 @DBOS.step(name='planner.v3.load_invocation', retries_allowed=False)
 def load_invocation(invocation_id):
+    from .capabilities import snapshot
     with transaction.atomic():
         invocation = AgentInvocation.objects.select_for_update().select_related('run').get(pk=invocation_id)
         if invocation.status == 'queued' and invocation.run.status != 'cancelled':
@@ -69,7 +70,10 @@ def load_invocation(invocation_id):
             invocation.save(update_fields=['status', 'updated_at'])
             AgentRun.objects.filter(pk=invocation.run_id).update(status='running')
         store.emit(invocation.run_id, 'status', {'status': 'cancelled' if invocation.run.status == 'cancelled' else 'running'}, key=f'running:{invocation_id}')
-        return {'run_id': str(invocation.run_id), 'inputs': invocation.inputs}
+        inputs = invocation.inputs
+        context = inputs.setdefault('context', {})
+        context['capabilities'] = snapshot(invocation.run.user)
+        return {'run_id': str(invocation.run_id), 'inputs': inputs}
 
 
 @DBOS.step(name='planner.v3.resume_interaction', retries_allowed=False)
@@ -112,6 +116,7 @@ async def run_invocation(invocation_id):
     data = await sync_to_async(load_invocation)(invocation_id)
     inputs, run_id = data['inputs'], data['run_id']
     deps = Dependencies(run_id, invocation_id, durable=True)
+    deps.capabilities = inputs.get('context', {}).get('capabilities', {})
     deps.enabled.update(inputs.get('enabled_tools', []))
     history = []
     settings = {'max_tokens': 2048}

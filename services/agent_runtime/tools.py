@@ -17,7 +17,7 @@ from services.agent_v2.registre import Registre
 from services.agent_v2.reconciliation import reconcilier
 from . import policy, store
 from .decision import open_decisions
-from .questions import Question
+from .questions import Question, answer_form, bound_arguments
 
 
 def failure(cause, message, data=None):
@@ -55,14 +55,17 @@ def arguments_for(name, arguments):
     model = Question if name == 'ask_question_custom' else TOOL_MAP[name].Parametres
     unknown = arguments.keys() - model.model_fields.keys()
     if unknown:
-        return None, failure('invalid_arguments', 'Champs inconnus.', {'fields': sorted(unknown)})
+        return None, failure('invalid_arguments', 'Champs inconnus. Respecte le schéma et conserve les contraintes.',
+                             {'fields': sorted(unknown), 'allowed_fields': sorted(set(model.model_fields) - {'confirm'})})
     if 'confirm' in model.model_fields:
         arguments['confirm'] = False
     try:
         validated = model.model_validate(arguments).model_dump(exclude_unset=True, mode='json')
     except ValidationError as error:
         return None, failure('invalid_arguments', 'Corrige les champs invalides et rappelle l’outil.',
-            {'fields': [{'path': list(e['loc']), 'type': e['type']} for e in error.errors()]})
+            {'fields': [{'path': list(e['loc']), 'type': e['type'],
+                         **({'constraint': e['msg'][:420]} if model is Question else {})}
+                        for e in error.errors(include_input=False, include_url=False)[:8]]})
     validated.pop('confirm', None)
     if dependencies:
         validated['depends_on'] = dependencies
@@ -91,7 +94,11 @@ def execute_call(run_id, call_id, name, arguments):
     if result.get('status') == 'waiting':
         update(run_id, call_id, name, 'waiting')
     if result.get('success') is False and 'operation_id' not in result:
-        update(run_id, call_id, name, 'failed')
+        # Only validation before execution is eligible for automatic repair.
+        if result.get('cause') in {'invalid_arguments', 'invalid_decision'}:
+            result['repair'] = {'tool': name, 'executed': False,
+                'instruction': 'Corrige cet appel ou demande le renseignement manquant. Ne rejoue aucun effet.'}
+        update(run_id, call_id, name, 'rejected' if result.get('repair') else 'failed')
         # Keep a diagnosis without storing model arguments or user content.
         store.emit(run_id, 'tool_rejected', {
             'tool': name if name in TOOL_MAP else 'unknown', 'cause': result.get('cause'),
@@ -139,13 +146,20 @@ def _execute_call_db(run_id, call_id, name, arguments):
             return waiting(interaction)
         pending = open_decisions(run) if name in policy.EFFECTS or name == 'ask_question_custom' else {}
         if name == 'ask_question_custom':
+            if target := args.get('target_tool'):
+                from .capabilities import available, snapshot
+                flags = snapshot(run.user)
+                if not available(target, flags) or (target == 'send_notification' and not flags['push_device']):
+                    return failure('capability_unavailable',
+                        'Ne collecte pas de données inutilisables. Propose une alternative ou la carte d’activation.',
+                        {'target_tool': target, 'capabilities': flags})
             refs = set(args.get('decision_ids', []))
             scope = args.get('scope', 'all')
             if not refs.issubset(pending) or any(scope not in ('all', pending[key]) for key in refs) or (not refs and any(
                     args.get('scope', 'all') in ('all', scope) for scope in pending.values())):
                 return failure('invalid_decision', 'Rattache la question aux operation_id des conflits concernés.',
                                {'open_decisions': pending})
-            return defer(run, call_id, args['kind'], args,
+            return defer(run, call_id, args['kind'], answer_form(args),
                          {'tool': name, 'arguments': args, 'signature': signature})
         if any(policy.touches(name, args, scope) for scope in pending.values()):
             return failure('decision_pending', "Attends le choix sur cette action. Utilise ask_question_custom avec decision_ids.",
@@ -336,6 +350,7 @@ def _resume_interaction_db(interaction_id):
             return failure('answer_missing', 'Cette interaction attend une réponse valide.')
         if interaction.kind != 'confirmation':
             return {'success': True, 'data': {'answer': interaction.answer,
+                                             **bound_arguments(interaction.question, interaction.answer),
                                              'decision_ids': interaction.question.get('decision_ids', [])},
                     'message': 'Réponse de l’utilisateur à cette question précise.'}
         prepared = interaction.prepared
