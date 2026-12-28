@@ -20,10 +20,15 @@ if [[ ! -d "$base/photon_data" ]]; then
   mv "$base/staging/photon_data" "$base/photon_data"
   unlink "$archive"
 fi
-echo "Photon $version starting on private port 2322"
 cd "$base"
 export HOME=/home/photon
-# Load the search indexes after every restart without using a customer query.
+# OpenSearch gives the embedded node 30s to recover all primary shards. The
+# remote volume is cold on a new container. Read it sequentially before that
+# deadline starts. This fills the reclaimable page cache, not the JVM heap.
+echo "Photon $version warming index files"
+find photon_data -type f -print0 | xargs -0 -r -P 4 -n 4 cat > /dev/null
+echo "Photon $version starting on private port 2322"
+# Initialize the search pipeline without using a customer query.
 (
   for attempt in {1..60}; do
     if curl -fgs --max-time 40 --noproxy '*' 'http://[::1]:2322/api/?q=Quebec&countrycode=ca&lang=fr&layer=city&limit=5' | grep -q '"geometry"'; then
