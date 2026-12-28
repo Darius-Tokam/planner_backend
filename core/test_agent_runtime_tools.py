@@ -19,6 +19,33 @@ class RuntimeToolsTests(TestCase):
         self.run = AgentRun.objects.create(user=self.user, conversation=self.conversation, payload_hash='x')
         self.task = Task.objects.create(user=self.user, title='Rapport')
 
+    def test_checklist_never_executes_a_plan_or_accepts_unverified_success(self):
+        from services.agent_runtime.progress import outcome, plan
+        for invalid in ([], ['create_task'], ['delete_task', 'done'], ['list_tasks'] * 9):
+            self.assertFalse(plan(self.run.pk, invalid)['success'])
+        self.assertFalse(self.run.events.exists())
+        names = ['list_tasks', 'create_task', 'delete_task']
+        for _ in range(2):
+            self.assertTrue(plan(self.run.pk, names)['success'])
+        self.assertEqual(self.run.events.filter(kind='plan').count(), 1)
+        self.assertFalse(self.run.operations.exists())
+        self.assertEqual(outcome({'tool_call_id': 'x', 'tool': 'create_task', 'success': True})['state'], 'unverified')
+        execute_call(self.run.pk, 'a', 'list_tasks', {})
+        for _ in range(2):
+            execute_call(self.run.pk, 'b', 'create_task', {'title': 'Titre confidentiel'})
+        execute_call(self.run.pk, 'c', 'delete_task', {'task_id': self.task.pk})
+        progress = store.history_metadata(self.run)['runtime_progress']
+        self.assertEqual(progress['tools'], names)
+        self.assertNotIn('confidentiel', str(progress))
+        self.assertEqual([s['state'] for s in progress['steps']], ['done', 'done', 'waiting'])
+        interaction = self.run.interactions.get()
+        interaction.status, interaction.answer = 'answered', {'approved': False}
+        interaction.save()
+        resume_interaction(interaction.pk)
+        self.assertTrue(Task.objects.filter(pk=self.task.pk).exists())
+        progress = store.history_metadata(self.run)['runtime_progress']
+        self.assertEqual([s['state'] for s in progress['steps']], ['done', 'done', 'declined'])
+
     def test_creation_verifies_and_replays_receipt(self):
         result = execute_call(self.run.pk, 'c1', 'create_task', {'title': 'Réviser'})
         self.assertEqual(result['receipt']['statut'], 'confirme')

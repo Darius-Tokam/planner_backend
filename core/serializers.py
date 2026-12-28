@@ -48,6 +48,7 @@ class UserProfileSerializer(serializers.ModelSerializer):
             'post_night_shift_wake_time',
             'peak_productivity_time',
             'max_deep_work_hours_per_day',
+            'use_fixed_transport', 'start_from_home', 'return_home',
             'transport_time_minutes',
             'prep_time_minutes',
             'safety_margin_minutes',
@@ -175,10 +176,10 @@ class UserPlaceSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = UserPlace
-        fields = ['id', 'name', 'kind', 'address', 'travel_minutes',
+        fields = ['id', 'name', 'kind', 'address', 'travel_minutes', 'confirmed', 'aliases', 'travel_mode',
                   'latitude', 'longitude', 'created_at']
         # lat/lng are populated server-side by geocoding, never client-supplied.
-        read_only_fields = ['id', 'latitude', 'longitude', 'created_at']
+        read_only_fields = ['id', 'confirmed', 'latitude', 'longitude', 'created_at']
 
 
 class RecurringBlockSerializer(serializers.ModelSerializer):
@@ -273,7 +274,7 @@ class RecurringBlockSerializer(serializers.ModelSerializer):
             and attrs.get('active') is True
             and not self.instance.active
         )
-        scheduling_fields = {'start_time', 'end_time', 'day_of_week', 'block_type', 'is_night_shift'}
+        scheduling_fields = {'place','start_time', 'end_time', 'day_of_week', 'block_type', 'is_night_shift'}
         is_create = self.instance is None
         scheduling_changed = (
             is_create
@@ -311,7 +312,7 @@ class RecurringBlockSerializer(serializers.ModelSerializer):
                 end_time,
                 bool(is_night_shift),
                 exclude_id=getattr(self.instance, 'id', None),
-                new_is_flexible=is_flexible,
+                proposed_place=attrs.get("place"), new_is_flexible=is_flexible,
                 start_date=attrs.get('start_date', getattr(self.instance, 'start_date', None)),
                 end_date=attrs.get('end_date', getattr(self.instance, 'end_date', None)),
             )
@@ -391,9 +392,33 @@ class RecurringBlockExceptionSerializer(serializers.ModelSerializer):
         return value
 
 
+class MailOrigin(serializers.Field):
+    """One lookup per authenticated serializer context. Never expose raw mail."""
+    def __init__(self):
+        super().__init__(source='*', read_only=True)
+
+    def to_representation(self, obj):
+        from courriels.models import Proposal
+        from rest_framework_simplejwt.authentication import JWTAuthentication
+        request = self.context.get('request')
+        if request is None or obj.user_id != getattr(getattr(request, 'user', None), 'pk', None):
+            return None
+        if getattr(request, 'successful_authenticator', None) is not None and not isinstance(
+                request.successful_authenticator, JWTAuthentication):
+            return None
+        key = ('mail_origins', obj.user_id)
+        if key not in self.context:
+            rows = Proposal.objects.filter(box__user_id=obj.user_id, state='applied').order_by('updated')
+            self.context[key] = {(kind, pk): str(ref) for ref, kind, pk in rows.values_list(
+                'pk', 'receipt__after__kind', 'receipt__after__id')}
+        kind = {Task:'task', ScheduledBlock:'event', Reminder:'reminder'}[type(obj)]
+        return self.context[key].get((kind, obj.pk))
+
+
 class TaskSerializer(serializers.ModelSerializer):
     """Serializer for Task model."""
 
+    mail_origin = MailOrigin()
     task_type_display = serializers.CharField(source='get_task_type_display', read_only=True)
     # Nested read-only venue so the frontend can show distance / departure for a
     # located task (ex: "Réunion 14h à l'UQAC"). `place` (write) sets the FK.
@@ -420,6 +445,7 @@ class TaskSerializer(serializers.ModelSerializer):
     class Meta:
         model = Task
         fields = [
+            'mail_origin',
             'id',
             'title',
             'description',
@@ -505,9 +531,11 @@ class TaskSerializer(serializers.ModelSerializer):
 
 
 class ReminderSerializer(serializers.ModelSerializer):
+    mail_origin = MailOrigin()
+
     class Meta:
         model = Reminder
-        fields = ['id', 'title', 'due_at', 'status', 'recurrence',
+        fields = ['id', 'mail_origin', 'title', 'due_at', 'status', 'recurrence',
                   'occurrence_date', 'delivered_count', 'sent_at', 'created_at']
         read_only_fields = ['id', 'status', 'recurrence', 'occurrence_date',
                             'delivered_count', 'sent_at', 'created_at']
@@ -641,12 +669,14 @@ class GoalSerializer(serializers.ModelSerializer):
 class ScheduledBlockSerializer(serializers.ModelSerializer):
     """Serializer for ScheduledBlock model."""
 
+    mail_origin = MailOrigin()
     task_title = serializers.CharField(source='task.title', read_only=True)
     task = TaskSerializer(read_only=True)
 
     class Meta:
         model = ScheduledBlock
         fields = [
+            'mail_origin',
             'id',
             'task',
             'task_title',

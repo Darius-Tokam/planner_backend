@@ -5,8 +5,10 @@ from django.contrib.auth.models import User
 from django.utils import timezone
 from pydantic import BaseModel, ConfigDict, Field
 
+from services.scheduling.agenda import agenda_by_day
 from services.scheduling.day_view import effective_day_entries
 from services.scheduling.constraints import fixed_constraints
+from services.scheduling.journeys import for_date
 from .base import ToolResult
 from .commun import DAY_NAMES
 
@@ -43,6 +45,7 @@ def execute(user: User, **kwargs) -> ToolResult:
         start = today - timedelta(days=today.weekday())  # Monday
 
     days_summary = []
+    agenda = agenda_by_day(user, start, 7)
     total_hours = 0
 
     for i in range(7):
@@ -71,6 +74,8 @@ def execute(user: User, **kwargs) -> ToolResult:
             "occupied_hours": round(day_minutes / 60, 1),
             "blocks": block_list,
             "detail": detail,
+            "agenda": agenda[day],
+            "journeys": for_date(user,day)[1],
             "reserved_margins": [c.as_dict() for c in fixed_constraints(user, day)
                                  if c.kind not in ("activity", "sleep")],
         })

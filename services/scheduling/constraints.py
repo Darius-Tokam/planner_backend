@@ -58,7 +58,9 @@ def components(start: int, end: int, source: dict, *, travel=0, prep=0, margin=0
 
 
 def source_for(item, day, *, scheduled=False) -> dict:
-    return dict(type='scheduled_task' if scheduled else 'recurring', id=item.pk,
+    place = getattr(item.task if scheduled else item, 'place', None)
+    physical = dict(place_id=place.pk, place_name=place.name) if place and place.confirmed and place.user_id==item.user_id else {}
+    return dict(**physical, type='scheduled_task' if scheduled else 'recurring', id=item.pk,
                 title=item.task.title if scheduled else item.title, date=day.isoformat(),
                 start_time=item.start_time.strftime('%H:%M'), end_time=item.end_time.strftime('%H:%M'),
                 **({'task_id': item.task_id} if scheduled else {'block_type': item.block_type}))
@@ -74,7 +76,7 @@ def on_day(parts, offset=0) -> list[Constraint]:
     return result
 
 
-def fixed_constraints(user, day, *, exclude_scheduled_id=None) -> list[Constraint]:
+def fixed_constraints(user, day, *, exclude_scheduled_id=None, routes=True) -> list[Constraint]:
     """Fixed activities and their margins, including adjacent-day spillovers."""
     from core.models import ScheduledBlock
     profile = getattr(user, 'profile', None)
@@ -89,6 +91,7 @@ def fixed_constraints(user, day, *, exclude_scheduled_id=None) -> list[Constrain
     # Do not invent an outward/return trip at the midnight seam.
     heads = {b.continuation_of_id for b in scheduled if b.continuation_of_id}
     # Tomorrow's preparation may begin today; yesterday's return may end today.
+    adjacent_places = set()
     for shift in (-1, 0, 1):
         occurrence_date = day + timedelta(days=shift)
         for block in recurring_occurrences(user, occurrence_date):
@@ -97,7 +100,12 @@ def fixed_constraints(user, day, *, exclude_scheduled_id=None) -> list[Constrain
             start, end = time_to_min(block.start_time), time_to_min(block.end_time)
             if is_overnight(block.start_time, block.end_time, block.is_night_shift):
                 end += 1440
-            parts = components(start, end, source_for(block, occurrence_date),
+            source = source_for(block, occurrence_date)
+            if source.get('place_id'):
+                adjacent_places.add(shift)
+            if end > 1440:
+                source.update(continuation=shift<0, continues=shift==0)
+            parts = components(start, end, source,
                 kind='sleep' if block.block_type == 'sleep' else 'activity',
                 **(commute_parts(block, profile, recurring=True) if not block.is_flexible else {}))
             result.extend(on_day(parts, shift * 1440))
@@ -107,10 +115,27 @@ def fixed_constraints(user, day, *, exclude_scheduled_id=None) -> list[Constrain
                 end += 1440
             is_tail = block.continuation_of_id is not None
             is_head = block.pk in heads
-            parts = components(start, 1440 if is_head or block.ends_at_midnight else end, source_for(block, occurrence_date, scheduled=True),
+            parts = components(start, 1440 if is_head or block.ends_at_midnight else end, dict(source_for(block, occurrence_date, scheduled=True), **({"continuation":True} if is_tail else {"continues":True} if is_head else {})),
                 **commute_parts(block.task, profile, recurring=False))
             parts = [p for p in parts if not (is_tail and p.direction == 'before' or is_head and p.direction == 'after')]
             result.extend(on_day(parts, shift * 1440))
+    if routes:
+        from dataclasses import replace
+        from .journeys import project
+        if any(c.source.get('place_id') for c in result):
+            result.extend(on_day(project(user, day, result)[0]))
+        for shift in (-1, 1):
+            if shift == -1 and not getattr(profile, 'return_home', False):
+                continue
+            other = day + timedelta(days=shift)
+            # Check the adjacent date's own full chain, never insert a home trip
+            # between the two halves of one overnight reservation.
+            if shift not in adjacent_places and not any(b.date == other and b.task.place_id for b in scheduled):
+                continue
+            base = fixed_constraints(user, other, exclude_scheduled_id=exclude_scheduled_id, routes=False)
+            edges = project(user, other, base)[0]
+            result.extend(replace(c, source=dict(c.source, spillover=True))
+                          for c in on_day(edges, shift * 1440))
     return sorted(result, key=lambda c: (c.start, c.end, c.source['type'], c.source['id']))
 
 
@@ -156,7 +181,12 @@ def describe_data(constraint: dict) -> str:
               'preparation': 'préparation', 'safety_margin': 'marge de sécurité'}
     link = {'before': 'avant', 'after': 'après'}.get(constraint.get('direction'), 'pour')
     source = constraint['source']
-    return (f"{labels[constraint['kind']]} ({constraint['start_time']}-{constraint['end_time']}) "
+    if constraint['kind']=='transport' and 'journey' in source:
+        trip = source['journey']
+        return f"trajet {trip['origin']} → {trip['destination']} ({trip['minutes']} min, {trip['departure']}-{trip['arrival']})"
+    origin = (' du profil' if constraint['kind'] in ('preparation', 'safety_margin') else
+              {'profile_transport': ' du profil', 'place': ' du lieu'}.get(constraint.get('policy'), ''))
+    return (f"{labels[constraint['kind']]}{origin} ({constraint['start_time']}-{constraint['end_time']}) "
             f"{link} « {source['title']} » ({source['start_time']}-{source['end_time']})")
 
 

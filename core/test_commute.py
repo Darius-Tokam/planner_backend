@@ -56,6 +56,7 @@ class BlockCommuteMinutesTest(TestCase):
         self.profile = self.user.profile
         self.profile.prep_time_minutes = 15
         self.profile.safety_margin_minutes = 10
+        self.profile.use_fixed_transport = True
         self.profile.transport_time_minutes = 20  # legacy flat buffer
         self.profile.save()
 

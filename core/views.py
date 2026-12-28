@@ -114,7 +114,15 @@ def _tap_de(request):
     option = str(request.data.get('tap_option') or '').strip()
     if not demande or not option:
         return None
-    return {'demande': demande, 'option': option}
+    tap = {'demande': demande, 'option': option}
+    if 'tap_shifts' in request.data:
+        try:
+            shifts = json.loads(request.data['tap_shifts'])
+        except (ValueError, TypeError):
+            shifts = []
+        # A malformed shift must never fall back to releasing the old slots.
+        tap['shifts'] = shifts if isinstance(shifts, list) else []
+    return tap
 
 
 def _reponse_question_de(request):
@@ -1531,7 +1539,7 @@ class ChatView(APIView):
         # vide est celle d'un formulaire, et le client doit savoir qu'une
         # question a ete posee pour ne pas demander de suggestions par-dessus.
         for cle in ('question_posee', 'question', 'question_motif', 'assistant_message_id',
-                    'conversation_id'):
+                    'conversation_id', 'mail_card', 'activation_notifications', 'question_custom'):
             if cle in result:
                 response_data[cle] = result[cle]
 
@@ -1935,7 +1943,10 @@ class DocumentViewSet(viewsets.ModelViewSet):
 
 # ============== UserPlace Views ==============
 
-class UserPlaceViewSet(viewsets.ModelViewSet):
+from .journey_views import JourneyActions
+
+
+class UserPlaceViewSet(JourneyActions, viewsets.ModelViewSet):
     """CRUD for the user's places (travel-time engine, Phase 1).
 
     Each place carries the usual trip duration from home; the scheduler derives
@@ -1955,7 +1966,7 @@ class UserPlaceViewSet(viewsets.ModelViewSet):
 
     def perform_update(self, serializer):
         address_changed = 'address' in serializer.validated_data
-        place = serializer.save()
+        place = serializer.save(**({'confirmed':False,'latitude':None,'longitude':None} if address_changed else {}))
         if address_changed or not place.has_coordinates:
             self._geocode(place)
 
@@ -2437,7 +2448,7 @@ class SchedulePlaceView(APIView):
     def post(self, request):
         from services.agent.tools import harnais, schedule_task_at
         allowed = ('title', 'date', 'start_time', 'end_time',
-                   'task_type', 'priority', 'description', 'scheduled_block_id', 'task_id')
+                   'task_type', 'priority', 'description', 'scheduled_block_id', 'task_id','place_id')
         payload = {k: request.data.get(k) for k in allowed
                    if request.data.get(k) is not None}
         result = harnais.appeler(schedule_task_at, request.user, payload)
@@ -2535,10 +2546,11 @@ class ScheduleView(APIView):
                 })
             day_cursor += timedelta(days=1)
 
+        source_context = {'request': request}
         data = {
             'recurring_blocks': RecurringBlockSerializer(recurring_blocks, many=True).data,
-            'scheduled_tasks': ScheduledBlockSerializer(scheduled_tasks, many=True).data,
-            'unscheduled_tasks': TaskSerializer(unscheduled_tasks, many=True).data,
+            'scheduled_tasks': ScheduledBlockSerializer(scheduled_tasks, many=True, context=source_context).data,
+            'unscheduled_tasks': TaskSerializer(unscheduled_tasks, many=True, context=source_context).data,
             'recurring_completions': RecurringBlockCompletionSerializer(recurring_completions, many=True).data,
             'recurring_exceptions': RecurringBlockExceptionSerializer(recurring_exceptions, many=True).data,
             'recurring_placements': recurring_placements,
@@ -2754,9 +2766,17 @@ class ScheduledBlockView(APIView):
 
             # Murs FIXES uniquement (récurrents fixes + autres blocs planifiés,
             # soi-même exclu): un bloc SOUPLE cède, il ne bloque pas un déplacement.
-            for busy_start, busy_end in fixed_busy_intervals(
-                request.user, candidate_date, exclude_scheduled_id=block.id
-            ):
+            if block.task.place_id and block.task.place.confirmed:
+                from services.agent.tools.commun import _reservation_conflict
+                from services.scheduling.constraints import source_for
+                failure = _reservation_conflict(request.user,candidate_date,s,e if e>s else e+1440,
+                    source_for(block,candidate_date,scheduled=True),exclude_ids=[block.pk])
+                if failure:
+                    return Response({'error': failure.message, **failure.data},status=status.HTTP_400_BAD_REQUEST)
+                walls = []
+            else:
+                walls = fixed_busy_intervals(request.user, candidate_date, exclude_scheduled_id=block.id)
+            for busy_start, busy_end in walls:
                 if candidate_interval[0] < busy_end and busy_start < candidate_interval[1]:
                     return Response(
                         {

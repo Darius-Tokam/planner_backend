@@ -126,6 +126,8 @@ class Command(BaseCommand):
                          if block.place_id is not None]
 
         for block in placed_blocks:
+            if block.place.confirmed:
+                continue
             travel = block.place.travel_minutes or 0
             if travel <= 0:
                 continue
@@ -173,6 +175,8 @@ class Command(BaseCommand):
         ).select_related("user", "user__profile", "task", "task__place")
 
         for sb in placed_tasks:
+            if sb.task.place.confirmed or sb.actually_completed or sb.task.completed or sb.continuation_of_id:
+                continue
             travel = sb.task.place.travel_minutes or 0
             if travel <= 0:
                 continue

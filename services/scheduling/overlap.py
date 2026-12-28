@@ -85,7 +85,7 @@ def find_recurring_conflicts(
     night_flag: bool = False,
     exclude_id=None,
     *,
-    new_is_flexible: bool = False,
+    proposed_place=None, new_is_flexible: bool = False,
     start_date=None, end_date=None,
 ):
     """Retourne les sources en conflit (titre, heures, planning_conflicts).
@@ -130,6 +130,8 @@ def find_recurring_conflicts(
     profile = getattr(user, 'profile', None)
     proposal = RecurringBlock.objects.filter(user=user, pk=exclude_id).select_related('place').first() if exclude_id else None
     proposal = proposal or SimpleNamespace(place=None)
+    if proposed_place:
+        proposal.place = proposed_place
     base = day_of_week * MINUTES_PER_DAY
     ns, ne = base + time_to_min(start_t), base + time_to_min(end_t)
     if night:
@@ -235,4 +237,20 @@ def find_recurring_conflicts(
             if details:
                 conflicts.append(SimpleNamespace(title=source['title'], start_time=b.start_time,
                     end_time=b.end_time, planning_conflicts=details))
+    if not conflicts and getattr(proposal.place,'confirmed',False):
+        from .constraints import fixed_constraints, Constraint
+        from .journeys import conflicts as journey_conflicts
+        first = lower + timedelta(days=(day_of_week-lower.weekday())%7)
+        dates = {first, *(day for day,*_ in dated if day.weekday()==day_of_week and day>=first)}
+        for day in sorted(dates):
+            if (end_date and day>end_date) or day in exceptional.get(exclude_id,set()):
+                continue
+            base_items = [c for c in fixed_constraints(user,day,routes=False)
+                          if not (c.source['type']=='recurring' and c.source['id']==exclude_id)]
+            source = dict(proposed_source,place_id=proposal.place.pk,date=day.isoformat())
+            hits,_ = journey_conflicts(user,day,base_items,[Constraint(ns-base,ne-base,'activity',source)])
+            if hits:
+                conflicts.append(SimpleNamespace(title=hits[0]['source']['title'],start_time=start_t,
+                    end_time=end_t,planning_conflicts=hits))
+                break
     return conflicts

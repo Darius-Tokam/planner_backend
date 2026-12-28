@@ -25,6 +25,9 @@ def execute(user: User, **kwargs) -> ToolResult:
     prefs = {
         "min_sleep_hours": profile.min_sleep_hours,
         "peak_productivity_time": profile.peak_productivity_time,
+        "start_from_home": profile.start_from_home,
+        "return_home": profile.return_home,
+        "use_fixed_transport": profile.use_fixed_transport,
         "transport_time_minutes": profile.transport_time_minutes,
         "max_deep_work_hours_per_day": profile.max_deep_work_hours_per_day,
         "onboarding_completed": profile.onboarding_completed,

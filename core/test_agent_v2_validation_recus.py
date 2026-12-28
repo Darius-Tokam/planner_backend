@@ -29,6 +29,23 @@ class ValidationRecusTests(TestCase):
         validation.enregistrer(self.registre, self.texte, self.verdict)
         self.assertFalse(validation.est_attestee(self.registre, self.texte))
 
+    def test_proposition_apres_conflit_sans_ecriture(self):
+        for cause, payload, expected in (
+            ('planning_conflict', {'mutated': False}, True),
+            ('unknown', {}, False),
+        ):
+            with self.subTest(cause=cause):
+                registre = Registre()
+                registre.ajouter('schedule_task_at', {}, ToolResult(
+                    False, cause=cause, data=payload, message='Réservation impossible.'))
+                registre.ajouter('find_free_slots', {}, ToolResult(
+                    True, data={'free_slots': [{'start_time': '10:27', 'journeys': [
+                        {'origin': 'A', 'destination': 'B', 'minutes': 22, 'margin': 5}]}]},
+                    message='Créneau calculé.'))
+                texte = 'Je te propose 10 h 27.'
+                validation.enregistrer(registre, texte, self.verdict)
+                self.assertEqual(validation.est_attestee(registre, texte), expected)
+
     def test_la_phrase_validee_est_rendue_intacte_apres_relecture(self):
         reconcilier(self.user, self.registre)
         self.assertIsNotNone(validation.etat_a_verifier(self.texte, self.registre))

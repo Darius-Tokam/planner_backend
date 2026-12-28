@@ -52,6 +52,12 @@ def public_card(result):
     """Use the same small projection for live results, reconnects and persisted messages."""
     card = {k: result[k] for k in ('operation_id', 'tool', 'success', 'cause', 'refresh',
                                   'notification_activation_required') if k in result}
+    from .catalog import MAIL_TOOLS
+    from .progress import outcome
+    if item := outcome(result):
+        card['step'] = item
+    if result.get('tool') in MAIL_TOOLS and (result.get('data') or {}).get('mail_card'):
+        card['mail_card'] = result['data']['mail_card']
     receipt = result.get('receipt') or {}
     if receipt:
         card['receipt'] = {k: receipt[k] for k in ('statut', 'source', 'summary') if k in receipt}
@@ -94,14 +100,19 @@ def commit_operation(run_id, call_id, tool, arguments, execute):
 
 def history_metadata(run, error=None):
     """Keep terminal cards with the message. Exclude raw tool data and private arguments."""
-    cards, activation = {}, False
+    from .progress import history
+    cards, activation, mail = {}, False, {}
     for pk, result in run.operations.order_by('created_at').values_list('pk', 'result'):
         activation |= bool(result.get('notification_activation_required'))
+        public = public_card(result)
+        if 'mail_card' in public:
+            mail = {'mail_card': public['mail_card']}
         receipt = result.get('receipt') or {}
         if not receipt and result.get('success') is not False:
             continue
-        cards[str(pk)] = {**public_card(result), 'operation_id': str(pk)}
-    return {'runtime_receipts': cards, 'runtime_error': error, 'activation_notifications': activation}
+        cards[str(pk)] = {**public, 'operation_id': str(pk)}
+    return {'runtime_receipts': cards, 'runtime_error': error, 'activation_notifications': activation,
+            **mail, **history(run)}
 
 
 def save_assistant(run):
@@ -126,6 +137,15 @@ def validate_answer(interaction, value):
     if not isinstance(value, dict):
         raise InvalidAnswer('Réponse structurée requise.')
     if interaction.kind == 'confirmation':
+        if interaction.prepared.get('tool') == 'replace_schedule' and 'shifts' in value:
+            from services.agent.tools.replace_schedule import InvalidPlan, validate_shifts
+            if set(value) != {'approved', 'shifts'} or value.get('approved') is not True:
+                raise InvalidAnswer('Confirme explicitement les décalages.')
+            try:
+                validate_shifts(interaction.question['schedule_plan']['suggestions'], value['shifts'])
+            except InvalidPlan as exc:
+                raise InvalidAnswer(str(exc)) from None
+            return value
         if set(value) != {'approved'} or type(value['approved']) is not bool:
             raise InvalidAnswer('Une décision explicite est requise.')
     elif interaction.kind == 'text' or set(value) == {'text'}:

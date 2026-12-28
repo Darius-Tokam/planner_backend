@@ -370,14 +370,17 @@ def _empreinte_entrees(user, debut, fin) -> str:
     entrees_ponctuels = [
         [
             s.id, str(s.date), str(s.start_time), str(s.end_time),
-            s.actually_completed,
+            s.actually_completed, s.task.place_id if s.task_id else None,
             (s.task.completed if s.task_id else None),
             (getattr(getattr(s.task, "place", None), "travel_minutes", 0) or 0),
         ]
         for s in ponctuels
     ]
     profil = getattr(user, "profile", None)
+    from core.models import UserPlace
     entrees_profil = [
+        getattr(profil,'start_from_home',False),getattr(profil,'return_home',False),getattr(profil,'use_fixed_transport',False),
+        list(UserPlace.objects.filter(user=user,confirmed=True).order_by('pk').values_list('pk','kind','latitude','longitude','travel_mode')),
         (getattr(profil, "transport_time_minutes", 0) or 0),
         (getattr(profil, "prep_time_minutes", 0) or 0),
         (getattr(profil, "safety_margin_minutes", 0) or 0),

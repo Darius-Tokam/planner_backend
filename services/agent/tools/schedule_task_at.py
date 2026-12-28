@@ -31,6 +31,7 @@ assert set(TypeTache.__args__) == VALID_TASK_TYPES, (
 class Parametres(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
+    place_id: int | None = Field(None, ge=1, description="Lieu confirmé issu de search_places, pour une nouvelle réservation.")
     scheduled_block_id: int | None = Field(None, ge=1, description="ID du créneau à déplacer, lu dans le planning.")
     task_id: int | None = Field(None, ge=1, description="ID de la tâche existante à planifier.")
     title: str = Field(
@@ -64,6 +65,12 @@ PARAMETERS = Parametres.model_json_schema()
 
 @transaction.atomic
 def execute(user: User, **kwargs) -> ToolResult:
+    User.objects.select_for_update().get(pk=user.pk)
+    return place(user, kwargs)
+
+
+def place(user, kwargs, *, moving=()):
+    """Caller holds the user lock. Only the batch executor supplies moving IDs."""
     title = (kwargs.get("title") or "").strip()
     if not title:
         return ToolResult(success=False, data={}, message="Titre requis.",
@@ -133,9 +140,18 @@ def execute(user: User, **kwargs) -> ToolResult:
     from services.commute import commute_parts
     source = dict(type='requested_task', id=getattr(task, 'pk', None), title=title,
         date=target_date.isoformat(), start_time=start_t.strftime('%H:%M'), end_time=end_t.strftime('%H:%M'))
+    venue = getattr(task, 'place', None)
+    if kwargs.get('place_id'):
+        from core.models import UserPlace
+        venue = UserPlace.objects.filter(user=user,pk=kwargs['place_id'],confirmed=True).first()
+        if not venue or task and task.place_id != venue.pk:
+            return ToolResult(False, cause='invalid_place',message="Vérifie le lieu avec search_places. Pour changer le lieu d’une tâche, utilise update_task.")
+    if venue and venue.confirmed and venue.user_id==user.pk:
+        source.update(place_id=venue.pk, place_name=venue.name)
+    travel = commute_parts(task, getattr(user, "profile", None), recurring=False)
     c = _reservation_conflict(user, target_date, s, e if e > s else e+1440, source,
-        commute=commute_parts(task, getattr(user, 'profile', None), recurring=False),
-        exclude_ids=[b.pk for b in (existing_main, existing_tail) if b is not None])
+        commute=travel,
+        exclude_ids=list(moving) + [b.pk for b in (existing_main, existing_tail) if b is not None])
     if c is not None:
         return c
 
@@ -144,7 +160,7 @@ def execute(user: User, **kwargs) -> ToolResult:
         task = Task.objects.create(
             user=user,
             title=title,
-            task_type=task_type,
+            task_type=task_type, place=venue,
             priority=kwargs.get("priority") or 5,
             description=kwargs.get("description") or "",
         )
@@ -196,6 +212,10 @@ def execute(user: User, **kwargs) -> ToolResult:
     elif existing_tail is not None:
         existing_tail.delete()
 
+    trips = {}
+    if source.get('place_id'):
+        from services.scheduling.journeys import for_date
+        trips = {'place_id':venue.pk, 'journeys':for_date(user,target_date)[1]}
     span = f" (traverse minuit, jusqu'au {DAY_NAMES[next_date.weekday()]})" if crosses_midnight else ""
     return ToolResult(
         success=True,
@@ -205,7 +225,8 @@ def execute(user: User, **kwargs) -> ToolResult:
             "date": target_date.isoformat(),
             "start_time": start_t.strftime("%H:%M"),
             "end_time": end_t.strftime("%H:%M"),
-            "overnight": crosses_midnight,
+            "overnight": crosses_midnight, **trips,
+            **({"reservation_components": travel} if travel else {}),
         }},
         message=(
             f"'{task.title}' planifié le {DAY_NAMES[target_date.weekday()]} "

@@ -74,7 +74,13 @@ def execute(user: User, **kwargs) -> ToolResult:
     if alert_at and (not deadline or alert_at > deadline):
         return ToolResult(False, message='Alerte après échéance.',
                           public="L’alerte doit arriver au plus tard à l’heure de la tâche.")
-    place = commun._resolve_place(
+    if kwargs.get('place_id'):
+        from core.models import UserPlace
+        place = UserPlace.objects.filter(user=user,confirmed=True,pk=kwargs['place_id']).first()
+        if place is None:
+            return ToolResult(False,cause='invalid_place',message="Lieu inconnu. Utilise search_places.")
+    else:
+        place = commun._resolve_place(
         user,
         place_name=kwargs.get("place_name"),
         place_address=kwargs.get("place_address"),

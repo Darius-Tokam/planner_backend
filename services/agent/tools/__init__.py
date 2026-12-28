@@ -21,7 +21,7 @@ from . import update_block
 from . import delete_block
 from . import clear_all_blocks
 from . import skip_block_occurrence
-from . import replace_block_occurrence
+from . import replace_block_occurrence, replace_schedule
 from . import restore_block_occurrence
 from . import list_tasks
 from . import create_task
@@ -30,7 +30,7 @@ from . import delete_task
 from . import complete_task
 from . import get_today_schedule
 from . import get_week_schedule
-from . import find_free_slots
+from . import find_free_slots, search_places, estimate_trip
 from . import schedule_task_at
 from . import check_feasibility
 from . import optimize_week
@@ -56,11 +56,13 @@ from . import present_form
 from . import present_choices
 from . import poser_question
 from . import ask_question_custom
+from . import mail
 
 logger = logging.getLogger(__name__)
 
 # Tous les outils, dans l'ordre historique de l'ancien registre.
 ALL_OUTILS = [
+    *mail.TOOLS,
     # Blocs
     list_blocks,
     create_block,
@@ -68,7 +70,7 @@ ALL_OUTILS = [
     delete_block,
     clear_all_blocks,
     skip_block_occurrence,
-    replace_block_occurrence,
+    replace_block_occurrence, replace_schedule,
     restore_block_occurrence,
     # Taches
     list_tasks,
@@ -79,7 +81,7 @@ ALL_OUTILS = [
     # Horaires
     get_today_schedule,
     get_week_schedule,
-    find_free_slots,
+    find_free_slots, search_places, estimate_trip,
     schedule_task_at,
     check_feasibility,
     optimize_week,
@@ -127,12 +129,12 @@ TOOL_MAP = OUTIL_MAP
 # done.quick_replies; v1 n'a pas ce relais et poserait une question sans
 # boutons. Ils restent dans ALL_OUTILS (v2 les expose via
 # services/agent_v2/outils.py) mais sortent de toute liste offerte a v1.
-V2_SEULEMENT = {"present_choices", "poser_question", "ask_question_custom",
+V2_SEULEMENT = {*mail.NAMES, "search_places", "estimate_trip", "present_choices", "poser_question", "ask_question_custom",
                 "manage_reminder", "list_reminders", "manage_recurrence",
                 "list_recurrences", "read_planning_skill",
                 # Outil compose ajoute pour la boucle unique: v2 le rend en une
                 # ligne de faits, v1 ne le connait pas.
-                "replace_block_occurrence", "resolve_document_entry"}
+                "replace_block_occurrence", "replace_schedule", "resolve_document_entry"}
 
 
 def get_tools_for_claude() -> list[dict]:

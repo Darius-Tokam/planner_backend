@@ -79,7 +79,12 @@ def execute(user: User, **kwargs) -> ToolResult:
                           public="L’alerte doit arriver au plus tard à l’heure de la tâche.")
 
     minutes = kwargs.get('travel_minutes')
-    if minutes is not None and task.place_id and commun.same_place(task.place, kwargs):
+    if kwargs.get('place_id'):
+        from core.models import UserPlace
+        task.place = UserPlace.objects.filter(user=user,confirmed=True,pk=kwargs['place_id']).first()
+        if task.place is None:
+            return ToolResult(False,cause='invalid_place',message="Lieu inconnu. Utilise search_places.")
+    elif minutes is not None and task.place_id and commun.same_place(task.place, kwargs):
         if task.place.user_id != user.pk:
             return ToolResult(False, cause='target_not_found', message="Lieu introuvable.")
         task.place.travel_minutes = minutes

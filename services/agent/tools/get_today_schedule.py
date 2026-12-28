@@ -5,14 +5,17 @@ from django.contrib.auth.models import User
 from django.utils import timezone
 from pydantic import BaseModel, ConfigDict, Field
 
+from services.scheduling.agenda import agenda_by_day
 from services.scheduling.day_view import effective_day_entries
 from services.scheduling.placement import free_gaps, _merge_intervals
 from services.scheduling.constraints import day_constraints
+from services.scheduling.journeys import for_date
 from .base import ISSUE_ECHEC, ToolResult
 from .commun import DAY_NAMES, DAY_START_MIN, DAY_END_MIN, _free_slots_from_intervals
 
 NAME = "get_today_schedule"
 DESCRIPTION = (
+    "Agenda inclut aussi les tâches à échéance et rappels, même sans réservation. "
     "Récupère le planning EFFECTIF d'un jour (blocs récurrents aux heures PLACÉES, "
     "tâches planifiées, créneaux libres). Consulte-le avant d'affirmer où se trouve "
     "une activité ou si elle a bougé, et parle des heures effectives, jamais de mémoire "
@@ -69,9 +72,11 @@ def execute(user: User, **kwargs) -> ToolResult:
         success=True,
         data={
             "date": target_date.isoformat(),
+            "journeys": for_date(user,target_date)[1],
             "constraints": [c.as_dict() for c in constraints],
             "day_name": day_name,
             "blocks": blocks,
+            "agenda": agenda_by_day(user, target_date)[target_date],
             "free_slots": free_slots,
             "total_blocks": len(blocks),
             "total_free_minutes": sum(s["duration_minutes"] for s in free_slots),

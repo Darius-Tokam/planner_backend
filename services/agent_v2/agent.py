@@ -423,6 +423,8 @@ def _chips_reponse(chips, demandes) -> list[dict]:
         info = par_texte.get((propre["label"], propre["value"]))
         if info:
             propre["demande"], propre["option"] = info
+            if len(demandes) == 1 and info[1] == "confirmer" and demandes[0].get("outil") == "replace_schedule":
+                propre["schedule_plan"] = demandes[0]["cible"]["schedule_plan"]
     return propres
 
 
@@ -561,7 +563,7 @@ class PlannerAgentV2:
             from services.agent_v2 import validation_recus
             mutation = any(a.est_mutation and a.succes for a in registre.actions)
             etat_recus = (validation_recus.etat_a_verifier(sortie, registre)
-                          if mutation and len(message) <= 6000 else None)
+                          if len(message) <= 6000 else None)
             questions_controle = {}
             etat_controle = etat_recus or {'reponse_assistant': sortie[:1200]}
             etat_controle['message'] = message[:6000]
@@ -576,7 +578,7 @@ class PlannerAgentV2:
                 verdict = (verdicts or {}).get("question_requiert_outil") or {}
                 question_exige_outil = jugement_exige_outil(verdict)
             retour = validation_recus.enregistrer(registre, sortie,
-                (verdicts or {}).get('reponse_etayee') or {}) if mutation else None
+                (verdicts or {}).get('reponse_etayee') or {}) if mutation or etat_recus is not None else None
             if question_exige_outil or not mutation:
                 retour = retour or retour_validation(sortie, registre,
                     faits_controle=faits_controle, question_exige_outil=question_exige_outil)
@@ -1076,9 +1078,18 @@ class PlannerAgentV2:
         # La question du tour est choisie AVANT les faits: les actions
         # retenues que cette question couvre n'ont pas a etre redites, les
         # autres recoivent leur ligne « pas encore ».
+        from services.agent_v2.validation_recus import est_attestee
+        prose_attestee = bool(reponse_boucle and est_attestee(registre, reponse_boucle.ouverture))
+        # Verified suggestions already answer the question. Preserve explicit
+        # forms and pending confirmations, but don't append unrelated slot chips.
+        proposition_verifiee = prose_attestee and any(
+            a.succes and a.outil == "find_free_slots" and
+            any("journeys" in s for s in (a.donnees or {}).get("free_slots", []))
+            for a in registre.actions
+        )
         gagnant = self._choisir_question(
             user, message, attachment, registre, attachment_traite_ce_tour,
-            reemises=reemises, sans_forcee=par_le_code,
+            reemises=reemises, sans_forcee=par_le_code or proposition_verifiee,
             lecture_typee=lecture_typee if regles.CRENEAUX in actives else None)
         if gagnant and gagnant.get("regle"):
             regle = gagnant["regle"]
@@ -1160,8 +1171,6 @@ class PlannerAgentV2:
         # rien produit d'utilisable. Les mutations réussies gardent leurs
         # reçus relus et les questions du code gardent leur priorité.
         mutation_reussie = any(a.succes and a.est_mutation for a in registre.actions)
-        from services.agent_v2.validation_recus import est_attestee
-        prose_attestee = bool(reponse_boucle and est_attestee(registre, reponse_boucle.ouverture))
         modele_prioritaire = bool(
             reponse_boucle is not None and not par_le_code and not budget_jour_epuise
             and not registre.budget_epuise and not lecture_masquee and not reemises
@@ -1413,6 +1422,11 @@ class PlannerAgentV2:
                 for a in registre.actions
             ],
         }
+        from services.agent.tools.mail import NAMES as MAIL_TOOLS
+        for action in reversed(registre.actions):
+            if action.outil in MAIL_TOOLS and (action.donnees or {}).get("mail_card"):
+                metadonnees["mail_card"] = action.donnees["mail_card"]
+                break
         metadonnees.update(metadonnees_lire)
         # Le serveur connait l'ensemble des appareils du compte, pas celui
         # qui affiche ce chat. Le frontend verifie CE terminal avant de montrer
@@ -1429,6 +1443,7 @@ class PlannerAgentV2:
             "response": response,
             "quick_replies": quick_replies,
             "activation_notifications": metadonnees['activation_notifications'],
+            **({"mail_card": metadonnees["mail_card"]} if "mail_card" in metadonnees else {}),
             "blocks_created": self._crees(registre, "create_block", "created"),
             "tasks_created": self._crees(registre, "create_task", "task"),
             "raisonnement": raisonnement,
@@ -1829,7 +1844,9 @@ class PlannerAgentV2:
                     "chips": [], "demandes": [], "cles_posees": [],
                     "interactive_inputs": formulaire}
 
-        if sans_forcee:
+        if sans_forcee or any(a.outil == "replace_schedule" or
+                              (a.outil == "schedule_task_at" and (a.donnees or {}).get("conflicts"))
+                              for a in registre.actions):
             return None
         if lecture_typee is not None:
             # Regle creneaux: la jambe typee passe d'abord; si elle ne rend

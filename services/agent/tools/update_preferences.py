@@ -30,6 +30,9 @@ class Parametres(BaseModel):
         default=None,
         description="Moment de pic de productivité",
     )
+    start_from_home: bool | None = None
+    return_home: bool | None = None
+    use_fixed_transport: bool | None = None
     transport_time_minutes: int | None = Field(
         default=None, ge=0, le=180,
         description="Temps de transport en minutes",
@@ -53,7 +56,7 @@ def execute(user: User, **kwargs) -> ToolResult:
 
     # NB : le choix du pic est valide par le harnais contre le schema
     # (Literal) avant execute ; plus de validate_choice ici.
-    for field in ["min_sleep_hours", "peak_productivity_time", "transport_time_minutes",
+    for field in ["start_from_home","return_home","use_fixed_transport","min_sleep_hours", "peak_productivity_time", "transport_time_minutes",
                    "max_deep_work_hours_per_day", "onboarding_completed"]:
         if field in kwargs and kwargs[field] is not None:
             setattr(profile, field, kwargs[field])

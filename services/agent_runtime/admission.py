@@ -30,7 +30,8 @@ def admit(user, conversation_id, turn_id, message, fingerprint, files=(), docume
             return existing
         if conversation.agent_runs.filter(status__in=ACTIVE).exists():
             raise store.Conflict('Termine la demande en cours ou réponds à sa question avant d’en envoyer une autre.')
-        latest = conversation.agent_runs.filter(status='completed').order_by('-created_at').first()
+        completed = conversation.agent_runs.filter(user=user, status='completed').order_by('-created_at', '-pk')
+        latest = completed.only('messages', 'created_at').first()
         history, omitted = bounded_history(latest.messages if latest else [])
         now = timezone.localtime()
         context = {'message_received_at': now.isoformat(), 'date': now.date().isoformat(),
@@ -42,7 +43,7 @@ def admit(user, conversation_id, turn_id, message, fingerprint, files=(), docume
             {'run_id': str(item.pk), 'request': item.prompt[:600],
              'answer_preview': str(item.result.get('message', ''))[:600],
              'instruction': 'Utilise read_turn pour relire les détails omis.'}
-            for item in conversation.agent_runs.filter(status='completed').order_by('-created_at')[kept:kept+3]]
+            for item in completed.only('prompt', 'result')[kept:kept+3]]
         # Do not drop committed effects just because their final prose failed.
         # The full receipts remain accessible via read_tool_result references.
         from core.models import AgentOperation

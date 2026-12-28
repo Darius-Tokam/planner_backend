@@ -36,6 +36,7 @@ class Parametres(BaseModel):
     end_time: str = Field(
         description="Heure de fin au format HH:MM (ex: '17:00')",
     )
+    place_id: int | None = Field(None, ge=1, description="Lieu confirmé issu de search_places.")
     location: str | None = Field(
         default=None,
         max_length=commun.LOCATION_MAX_LENGTH,
@@ -63,6 +64,12 @@ PARAMETERS = Parametres.model_json_schema()
 
 
 def execute(user: User, **kwargs) -> ToolResult:
+    venue = None
+    if kwargs.get('place_id'):
+        from core.models import UserPlace
+        venue = UserPlace.objects.filter(user=user,confirmed=True,pk=kwargs['place_id']).first()
+        if not venue:
+            return ToolResult(False, cause='invalid_place',message="Lieu inconnu. Utilise search_places.")
     title = kwargs["title"]
     block_type = kwargs["block_type"]
     # Noms ou numeros: le modele se trompait sur samedi et dimanche.
@@ -74,7 +81,7 @@ def execute(user: User, **kwargs) -> ToolResult:
     days = commun.normaliser_jours(raw_days)
     start_time = kwargs["start_time"]
     end_time = kwargs["end_time"]
-    location = kwargs.get("location", "")
+    location = venue.name if venue else kwargs.get("location", "")
     flexibility = kwargs.get("flexibility")
     is_night_shift = kwargs.get("is_night_shift", False)
 
@@ -172,7 +179,7 @@ def execute(user: User, **kwargs) -> ToolResult:
                     start_t,
                     end_t,
                     is_night_shift,
-                    new_is_flexible=nf, start_date=bounds.get("start_date"), end_date=bounds.get("end_date"),
+                    proposed_place=venue, new_is_flexible=nf, start_date=bounds.get("start_date"), end_date=bounds.get("end_date"),
                 )
                 if conflicts:
                     overlap = conflicts[0]
@@ -201,7 +208,7 @@ def execute(user: User, **kwargs) -> ToolResult:
                     start_time=start_t,
                     end_time=end_t,
                     flexibility=flexibility,
-                    location=location,
+                    location=location, place=venue,
                     is_night_shift=is_night_shift,
                     **bounds,
                 )
@@ -224,7 +231,8 @@ def execute(user: User, **kwargs) -> ToolResult:
         msg += f". {len(skipped)} sauté(s): " + "; ".join(s.get("reason", "") for s in skipped)
 
     from services.commute import commute_parts
-    margins = commute_parts(None, getattr(user, 'profile', None), recurring=True) if not nf else {}
+    from types import SimpleNamespace
+    margins = commute_parts(SimpleNamespace(place=venue), getattr(user, 'profile', None), recurring=True) if not nf else {}
     before = margins.get('travel', 0) + margins.get('prep', 0) + margins.get('margin', 0)
     after = margins.get('travel', 0)
     if any(s.get('conflicts') for s in skipped):
@@ -239,6 +247,7 @@ def execute(user: User, **kwargs) -> ToolResult:
               "alternatives_need_validation": bool(skipped),
               "requires_user_decision": any(s.get('conflicts') for s in skipped),
               "requested_reservation": {"before_minutes": before, "after_minutes": after},
+              "reservation_components": margins,
               "conflicts": [d for item in skipped for d in item.get("conflicts", [])]},
         message=msg,
         # Ne rend que si rien n'a ete cree ni saute (aucun jour valide) :

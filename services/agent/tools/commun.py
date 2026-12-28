@@ -133,6 +133,7 @@ def _block_to_dict(block: RecurringBlock) -> dict:
         "end_time": block.end_time.strftime("%H:%M"),
         "flexibility": block.flexibility,
         "location": block.location or None,
+        **({"place_id":block.place_id} if getattr(block,"place_id",None) else {}),
         "is_night_shift": block.is_night_shift,
         "start_date": block.start_date.isoformat() if block.start_date else None,
         "end_date": block.end_date.isoformat() if block.end_date else None,
@@ -173,6 +174,7 @@ class ChampsLieu(BaseModel):
     """Champs lieu partages create/update task (ex _PLACE_PARAMS)."""
     model_config = ConfigDict(extra="ignore")
 
+    place_id: int | None = Field(None, ge=1, description="Identifiant d'un lieu personnel confirmé par search_places.")
     place_name: str | None = Field(
         default=None,
         description="Nom du lieu du rendez-vous si la tâche a lieu quelque part (ex: 'UQAC', 'Clinique'). Déclenche les rappels de départ.",
@@ -269,7 +271,7 @@ def _resolve_place(user, place_name=None, place_address=None, travel_minutes=Non
     if changed:
         place.save()
     # Géocode si pas encore de coordonnées (best-effort, gratuit).
-    if not place.has_coordinates:
+    if not place.has_coordinates and not place.confirmed:
         from services.geocoding import geocode_address
         coords = geocode_address(place.address or place.name)
         if coords:
@@ -352,7 +354,8 @@ def _task_to_dict(task: Task) -> dict:
     if task.place_id:
         d["place"] = {
             "name": task.place.name,
-            "address": task.place.address or None,
+            "place_id": task.place_id,
+            "address": None if task.place.confirmed else task.place.address or None,
             "has_coordinates": task.place.has_coordinates,
             "travel_minutes": task.place.travel_minutes,
         }
@@ -404,7 +407,17 @@ def _reservation_conflict(user, target_date, s, e, source, *, commute=None, excl
     for shift in range(min(c.start for c in parts)//1440, (max(c.end for c in parts)-1)//1440+1):
         day = target_date + timedelta(days=shift)
         existing = day_constraints(user, day, exclude_scheduled_id=exclude_ids, hard_only=True)
-        for requested in on_day(parts, -shift*1440):
+        additions = on_day(parts, -shift*1440)
+        if e > 1440 and source.get('place_id'):
+            from dataclasses import replace
+            additions = [replace(c, source=dict(c.source, continuation=shift > 0, continues=shift == 0))
+                         for c in additions]
+        if source.get('place_id'):
+            from services.scheduling.journeys import conflicts
+            transport_hits, _ = conflicts(user,day,existing,additions)
+            hits.extend(transport_hits)
+            existing = [c for c in existing if c.policy != 'journey' or c.source.get('spillover')]
+        for requested in additions:
             for constraint in existing:
                 if not constraint.overlaps(requested.start, requested.end):
                     continue
@@ -412,7 +425,13 @@ def _reservation_conflict(user, target_date, s, e, source, *, commute=None, excl
                 detail.update(date=day.isoformat(), requested_constraint=requested.as_dict(),
                               requested_kind=requested.kind)
                 hits.append(detail)
-    return _conflict_result(target_date, s, e, hits)
+    result = _conflict_result(target_date, s, e, hits)
+    if result:
+        result.data['reservation_check'] = {
+            'date': target_date.isoformat(), 'duration': e - s,
+            'place_id': source.get('place_id'),
+        }
+    return result
 
 
 def _conflict_result(target_date, s, e, hits):
@@ -434,7 +453,7 @@ def _conflict_result(target_date, s, e, hits):
                            'kind': first['kind'], 'source': first['source']}},
         message=(f"Ce créneau ({_minutes_to_str(s)}-{_minutes_to_str(e)}) chevauche : "
                  + '; '.join(describe_data(c) + (' face à ' + describe_data(c['requested_constraint'])
-                           if c.get('requested_kind', 'activity') != 'activity' else '') for c in hits)
+                           if c.get('requested_constraint') and c.get('requested_kind', 'activity') != 'activity' else '') for c in hits)
                  + '. Aucun changement effectué. Les marges ne sont pas les horaires des activités. '
                    'Une autre heure ou la modification d’une contrainte demande le choix de l’utilisateur.'),
     )

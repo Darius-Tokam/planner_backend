@@ -45,6 +45,10 @@ class UserProfile(models.Model):
         default='morning'
     )
     max_deep_work_hours_per_day = models.PositiveIntegerField(default=4)
+    # Only use an anonymous buffer when explicitly requested.
+    use_fixed_transport = models.BooleanField(default=False)
+    start_from_home = models.BooleanField(default=False)
+    return_home = models.BooleanField(default=False)
     transport_time_minutes = models.PositiveIntegerField(default=0)
     prep_time_minutes = models.PositiveIntegerField(
         default=15,
@@ -256,6 +260,14 @@ class UploadedDocument(models.Model):
         ordering = ['-uploaded_at']
 
 
+class RouteEstimate(models.Model):
+    # Only the short-lived, non-GPS Amazon result. No raw coordinates or addresses.
+    key = models.CharField(primary_key=True, max_length=80)
+    user = models.ForeignKey(User,on_delete=models.CASCADE)
+    value = models.JSONField()
+    expires = models.DateTimeField(db_index=True)
+
+
 class UserPlace(models.Model):
     """A place the user goes to (work, school, gym...) with its travel time.
 
@@ -278,6 +290,9 @@ class UserPlace(models.Model):
     name = models.CharField(max_length=100)
     kind = models.CharField(max_length=10, choices=KIND_CHOICES, default='other')
     address = models.CharField(max_length=300, blank=True)
+    aliases = models.CharField(max_length=240, blank=True)
+    travel_mode = models.CharField(max_length=12, choices=[("drive", "Voiture"), ("walk", "Marche"), ("transit", "Transport en commun")], default="drive")
+    confirmed = models.BooleanField(default=False)
     travel_minutes = models.PositiveIntegerField(
         default=0,
         help_text="Durée habituelle du trajet depuis la maison (minutes).",

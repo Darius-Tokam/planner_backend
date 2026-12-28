@@ -61,11 +61,13 @@ def commute_window(
 def commute_parts(item, profile, *, recurring: bool) -> dict:
     """The same policy feeds interval arithmetic and the public explanation."""
     place = getattr(item, 'place', None)
+    if place and getattr(place, 'confirmed', False):
+        return {}  # Managed once per adjacent pair by scheduling.journeys.
     travel = getattr(place, 'travel_minutes', 0) or 0
     if travel > 0:
         return dict(travel=travel, prep=getattr(profile, 'prep_time_minutes', 0) or 0,
                     margin=getattr(profile, 'safety_margin_minutes', 0) or 0, policy='place')
-    if recurring:
+    if recurring and getattr(profile, 'use_fixed_transport', False):
         return dict(travel=getattr(profile, 'transport_time_minutes', 0) or 0, policy='profile_transport')
     return {}
 
