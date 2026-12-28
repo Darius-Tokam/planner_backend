@@ -45,10 +45,11 @@ def execute(user, **kw):
             cause="invalid_arguments",
             message="Précise les deux lieux confirmés, la date et une seule heure de départ ou d’arrivée.",
         )
-    return timed_estimate(user, a, b, day, anchor, depart, kw.get("mode"))
+    return timed_estimate(a, b, day, anchor, depart, kw.get("mode"))
 
 
-def timed_estimate(user, a, b, day, anchor, depart, mode, *, temporary=False):
+def timed_estimate(a, b, day, anchor, depart, mode, *, temporary=False):
+    """Return only the routed interval. Appointment buffers belong to scheduling."""
     minute = anchor.hour * 60 + anchor.minute
     result = routing.estimate(a, b, at(day, minute), depart=depart, mode=mode, gps=temporary)
     if result is None:
@@ -68,9 +69,8 @@ def timed_estimate(user, a, b, day, anchor, depart, mode, *, temporary=False):
             arrival=at(day, end).strftime("%H:%M"),
             arrive_at=at(day, end).isoformat(),
             leave_at=at(day, start).isoformat(),
-            preparation_minutes=user.profile.prep_time_minutes,
-            safety_margin_minutes=user.profile.safety_margin_minutes,
+            time_scope="travel_only",
             validates_appointment=False,
         ),
-        message="Trajet brut. Pour vérifier un rendez-vous avec ses marges, appelle find_free_slots avec place_id et la durée.",
+        message="Départ et arrivée du trajet seul, sans préparation ni marge. Pour vérifier un rendez-vous avec ses marges, appelle find_free_slots avec place_id et la durée.",
     )

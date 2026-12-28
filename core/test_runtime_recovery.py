@@ -203,6 +203,49 @@ class RecoveryTests(TransactionTestCase):
         self.assertTrue(estimate.call_args.kwargs['depart'])
         self.assertEqual(result['data']['arrival'], '00:33')
         self.assertIn('2027-01-03', result['data']['arrive_at'])
+        self.assertEqual(result['data']['time_scope'], 'travel_only')
+        self.assertNotIn('preparation_minutes', result['data'])
+        self.assertNotIn('safety_margin_minutes', result['data'])
+
+    @patch('services.routing.estimate', return_value={'minutes': 93, 'metres': 98000})
+    def test_arrival_constraint_only_returns_actual_travel_interval(self, estimate):
+        self.run.prompt = 'Arriver à 00:45.'
+        self.run.save(update_fields=['prompt'])
+        profile = self.user.profile
+        profile.prep_time_minutes, profile.safety_margin_minutes = 25, 12
+        profile.save()
+        a, b = [UserPlace.objects.create(user=self.user, name=n, confirmed=True) for n in ('A', 'B')]
+        result = self.tool('estimate_trip', date='2027-01-02', origin_id=a.pk, destination_id=b.pk,
+                           arrival='00:45', mode='drive')
+        self.assertTrue(result['success'], result)
+        self.assertFalse(estimate.call_args.kwargs['depart'])
+        data = result['data']
+        self.assertEqual(data['time_scope'], 'travel_only')
+        self.assertEqual(data['leave_at'][:16], '2027-01-01T23:12')
+        self.assertEqual(data['arrive_at'][:16], '2027-01-02T00:45')
+        self.assertNotIn('preparation_minutes', data)
+        self.assertNotIn('safety_margin_minutes', data)
+        self.assertEqual(store.public_card(result)['trip']['leave_at'], data['leave_at'])
+
+    @patch.dict(os.environ, PLANNER_ROUTING='osm', PLANNER_PHOTON_URL='http://photon.railway.internal:2322')
+    @patch('services.routing.requests.get')
+    def test_geocoder_retries_one_slow_read_but_not_other_errors(self, get):
+        import requests
+        from services import routing
+        empty = Mock(status_code=200, json=Mock(return_value={'features': []}))
+        get.side_effect = [requests.ReadTimeout(), empty]
+        self.assertEqual(routing.photon_search('Ville'), [])
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(get.call_args_list[0].args, get.call_args_list[1].args)
+        self.assertEqual(get.call_args_list[0].kwargs['params'], get.call_args_list[1].kwargs['params'])
+        get.reset_mock()
+        get.side_effect = requests.ReadTimeout()
+        self.assertIsNone(routing.photon_search('Ville'))
+        self.assertEqual(get.call_count, 2)
+        get.reset_mock()
+        get.side_effect = [Mock(status_code=429)]
+        self.assertIsNone(routing.photon_search('Ville'))
+        self.assertEqual(get.call_count, 1)
 
     @override_settings(DEBUG=False)
     @patch.dict(os.environ, PLANNER_ROUTING='osm', PLANNER_PHOTON_URL='https://photon.komoot.io',
