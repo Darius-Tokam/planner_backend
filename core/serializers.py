@@ -739,11 +739,20 @@ class ConversationMessageSerializer(serializers.ModelSerializer):
         fields = ['id', 'role', 'content', 'attachment', 'metadata', 'created_at']
         read_only_fields = ['id', 'role', 'created_at']
 
+    @classmethod
+    def public_metadata(cls, message):
+        meta = message.metadata
+        if not isinstance(meta, dict):
+            return {}
+        hidden = set(cls.METADONNEES_INTERNES)
+        if message.role == 'assistant' and meta.get('engine_version') != 'v3':
+            # Preserve the transcript without rendering obsolete approval controls.
+            hidden.update(('quick_replies', 'interactive_inputs', 'question_custom', 'question_posee'))
+        return {key: value for key, value in meta.items() if key not in hidden}
+
     def to_representation(self, instance):
         data = super().to_representation(instance)
-        meta = data.get('metadata')
-        if isinstance(meta, dict) and any(cle in meta for cle in self.METADONNEES_INTERNES):
-            data['metadata'] = {k: v for k, v in meta.items() if k not in self.METADONNEES_INTERNES}
+        data['metadata'] = self.public_metadata(instance)
         return data
 
 

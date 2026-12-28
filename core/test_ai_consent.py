@@ -98,12 +98,11 @@ class AIGateTests(TestCase):
 
     def test_avec_consentement_le_chat_passe(self):
         self._consent()
-        with patch.object(AgentConversation, 'process_message', return_value={
-            'response': 'Bonjour !', 'quick_replies': [],
-        }) as process:
+        from core.models import AgentInvocation
+        with patch('core.runtime_views.SingleMessageView.wait_seconds', 0):
             res = self.client.post('/api/chat/', {'message': 'salut'}, format='multipart')
-        self.assertEqual(res.status_code, 200)
-        process.assert_called_once()
+        self.assertEqual(res.status_code, 202)
+        self.assertTrue(AgentInvocation.objects.filter(run_id=res.data['run_id']).exists())
 
     def test_la_revocation_referme_la_porte(self):
         self._consent()

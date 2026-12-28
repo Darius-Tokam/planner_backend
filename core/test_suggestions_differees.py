@@ -9,7 +9,7 @@ question_motif.
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -19,6 +19,7 @@ from services.agent_v2.suggestions import (filtrer_suggestions,
                                            tour_a_pose_une_question)
 
 
+@override_settings(ROOT_URLCONF='core.legacy_chat_test_urls')
 class _AvecClient(TestCase):
     def setUp(self):
         self.user = User.objects.create_user("differe", password="pw-123456")

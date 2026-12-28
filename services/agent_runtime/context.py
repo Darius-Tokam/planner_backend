@@ -1,6 +1,32 @@
 import json
 
-from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
+from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ModelResponse, TextPart, UserPromptPart
+
+
+def prior_transcript(conversation):
+    """Seed the first V3 turn with recent complete exchanges from this owner.
+
+    Text only. A historical receipt, question or approval is never a live tool call.
+    Subsequent invocations already contain their own bounded history.
+    """
+    rows = conversation.messages.filter(user_id=conversation.user_id).exclude(
+        metadata__has_key='run_id',
+    ).order_by('-created_at', '-pk').values_list('role', 'content')[:16]
+    pairs, reply = [], None
+    for role, content in rows:
+        if role == 'assistant':
+            reply = content
+        elif role == 'user':
+            if content and reply:
+                pairs.append((content, reply))
+            reply = None
+    messages = []
+    for prompt, response in reversed(pairs):
+        messages.extend([
+            ModelRequest(parts=[UserPromptPart(content=prompt[:2500])]),
+            ModelResponse(parts=[TextPart(content=response[:2500])]),
+        ])
+    return messages
 
 
 def bounded_history(raw, *, max_bytes=48000, max_turns=8):
