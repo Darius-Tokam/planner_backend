@@ -1,0 +1,28 @@
+#!/bin/bash
+set -euo pipefail
+version=canada-release-261220
+base="/data/$version"
+if [[ ! -d "$base/photon_data" ]]; then
+  echo "Photon $version preparing index"
+  df -h /data
+  mkdir -p "$base" "$base/staging"
+  archive="$base/index.tar.bz2"
+  aria2c --continue=true --auto-file-renaming=false --file-allocation=none --max-tries=4 \
+    --max-connection-per-server=4 --split=4 --min-split-size=128M --timeout=60 \
+    --enable-color=false --summary-interval=30 --show-console-readout=false \
+    --dir="$base" --out=index.tar.bz2 \
+    "https://download1.graphhopper.com/public/north-america/canada/photon-db-$version.tar.bz2"
+  echo "ddd2e9de393df07798403534c90a3e07  $archive" | md5sum -c -
+  echo "Photon unpacking"
+  lbzip2 -n 4 -dc "$archive" | tar -x --no-same-owner -C "$base/staging"
+  test -d "$base/staging/photon_data"
+  chown -R photon:photon "$base/staging/photon_data"
+  mv "$base/staging/photon_data" "$base/photon_data"
+  unlink "$archive"
+fi
+echo "Photon $version starting on private port 2322"
+cd "$base"
+export HOME=/home/photon
+exec setpriv --reuid=photon --regid=photon --init-groups java \
+  -XX:ActiveProcessorCount=3 -Xms384m -Xmx1536m -jar /opt/photon/photon.jar serve \
+  -listen-ip :: -listen-port 2322

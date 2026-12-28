@@ -215,21 +215,28 @@ def _road(origin, destination, mode, when, depart):
     base = osrm_url(mode)
     if base:
         profile = "foot" if mode == "walk" else "driving"
+        # The geocoder covers more territory than the road graph. Never snap
+        # a remote endpoint to a road at the edge of the extract.
+        radius = 300 if mode == "walk" else 1000
         points = ";".join(
             f"{float(lon):.7f},{float(lat):.7f}" for lon, lat in (origin, destination)
         )
         response = requests.get(
             f"{base}/route/v1/{profile}/" + points,
-            params={"overview": "false"},
+            params={"overview": "false", "radiuses": f"{radius};{radius}"},
             headers={
                 "User-Agent": "PlannerAI/1.0 (https://planneria.app)"
             },
             allow_redirects=False,
             timeout=(2, 6),
         )
+        if response.status_code == 400:
+            return None  # NoSegment / NoRoute. Never log the request URL.
         response.raise_for_status()
         payload = response.json()
-        if payload.get("code") != "Ok":
+        if payload.get("code") != "Ok" or any(
+            point.get("distance", 0) > radius for point in payload.get("waypoints", [])
+        ):
             return None
         route = payload["routes"][0]
         return route["duration"], route["distance"], "OSRM · OpenStreetMap"

@@ -17,6 +17,17 @@ OSRM estime la durée sans trafic en direct. Une instance absente, une recherche
 
 Avant ouverture, vérifier une recherche par ville, une ambiguïté, une route inexistante et les deux sens du calcul. Le mode local `osrm-test` avec DEBUG fait appel aux démonstrations publiques de Photon et d’OSRM pour quelques lieux publics. Il reste exclu en production. Les [conditions de Photon](https://github.com/komoot/photon#demo-server) et [celles du serveur OSRM](https://github.com/Project-OSRM/osrm-backend/wiki/Demo-server) ne permettent pas de les traiter comme services de production de Planner.
 
+### Instances privées de Planner sur Railway
+
+| Service interne | Données initiales | Source de déploiement |
+| --- | --- | --- |
+| `planner-photon.railway.internal:2322` | [Index Photon du Canada du 20 décembre 2026](https://download1.graphhopper.com/public/north-america/canada/) | `infra/railway-maps/photon` |
+| `planner-osrm.railway.internal:5000` | [Réseau du Québec du 27 décembre 2026](https://download.geofabrik.de/north-america/canada/quebec.html), voiture | `infra/railway-maps/osrm` |
+
+Chaque service possède son propre volume monté sur `/data`. Déployer uniquement le sous-dossier concerné avec `railway up infra/railway-maps/<moteur> --path-as-root -e production -s planner-<moteur> --detach`. Conserver les ports internes sans domaine public ni proxy TCP. Configurer les racines HTTP privées sur l’API, le worker de chat et les rappels. Le routage refuse un point à plus de 1 km du réseau automobile afin de limiter les faux trajets hors couverture.
+
+Au premier démarrage, suivre les journaux jusqu’à la fin de l’import et vérifier les deux API depuis le réseau privé. Contrôler une ville avec la couche `city` et une route entre deux points publics. Le démarrage du conteneur ne garantit pas la disponibilité du moteur. Pour actualiser les cartes, changer ensemble la version de l’extrait et sa somme de contrôle chez le fournisseur. Vérifier l’espace libre avant de construire la nouvelle version et garder le répertoire précédent jusqu’à la validation. Pour revenir à l’index précédent, redéployer la version précédente du script avec le même volume. Les fournisseurs ne garantissent pas la conservation indéfinie des archives datées.
+
 ## Règles
 
 Les deux agents utilisent les mêmes outils `search_places`, `estimate_trip` et le moteur `services/scheduling/journeys.py`. Un lieu enregistré est propre au compte. Seul un lieu confirmé avec coordonnées entre dans les calculs. Le mode choisi pour la destination s’applique au segment entrant. Pour un retour demandé, le moteur utilise le mode du lieu de départ. Les activités à distance ne changent pas de lieu.

@@ -256,6 +256,7 @@ class RecoveryTests(TransactionTestCase):
         self.assertFalse(result['data']['traffic'])
         self.assertEqual(get.call_args_list[1].kwargs['params']['layer'], 'city')
         self.assertNotIn('layer', get.call_args_list[0].kwargs['params'])
+        self.assertEqual(get.call_args.kwargs['params']['radiuses'], '1000;1000')
         self.assertIn('routes.example.test/route/v1/driving/-71.0700000,48.4100000;-72.5000000,45.8900000',
                       get.call_args.args[0])
         self.assertTrue(store.public_card(result)['osm'])
@@ -270,6 +271,18 @@ class RecoveryTests(TransactionTestCase):
         self.assertFalse(self.user.places.exists())
         self.assertEqual(execute_call(self.run.pk, 'public', 'estimate_trip', args), result)
         self.assertEqual(get.call_count, 3)
+
+    @patch.dict(os.environ, PLANNER_ROUTING='osm', PLANNER_OSRM_DRIVE_URL='http://osrm.railway.internal:5000')
+    @patch('services.routing.requests.get')
+    def test_never_snap_out_of_region_endpoint_to_a_remote_road(self, get):
+        from services import routing
+        get.return_value = Mock(status_code=400, json=Mock(return_value={'code': 'NoSegment'}))
+        origin, destination = (-71.07, 48.41), (-123.12, 49.28)
+        self.assertIsNone(routing._road(origin, destination, 'drive', timezone.now(), True))
+        get.return_value = Mock(status_code=200, json=Mock(return_value={
+            'code': 'Ok', 'routes': [{'duration': 10, 'distance': 200}],
+            'waypoints': [{'distance': 13}, {'distance': 2500000}]}))
+        self.assertIsNone(routing._road(origin, destination, 'drive', timezone.now(), True))
 
     @patch.dict(os.environ, PLANNER_ROUTING='osm', PLANNER_OSRM_DRIVE_URL='https://routes.example.test')
     @patch('services.routing.estimate')
