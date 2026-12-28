@@ -46,7 +46,7 @@ class Question(BaseModel):
     kind: Literal['choice', 'text', 'form']
     target_tool: str | None = Field(None, max_length=100, description=(
         "Outil auquel les champs du formulaire sont destinés. Utilise ses noms de paramètres comme id. "
-        "time_range fournit start_time et end_time. Omettre pour un choix général."))
+        "time_range fournit start_time et end_time. Omettre pour un choix général ou une préférence sans action."))
     question: str = Field(min_length=1, max_length=400)
     scope: Literal['all', 'calendar', 'tasks', 'goals', 'alerts', 'preferences'] = Field(
         default='all', description="Domaine qui dépend de cette réponse. all si la demande est indivisible ou ambiguë.")
@@ -70,8 +70,9 @@ class Question(BaseModel):
             if self.kind != 'form':
                 raise ValueError('target_tool sert uniquement aux formulaires.')
             validate_bindings(self)
-        elif self.kind == 'form' and self.scope != 'all' and not self.decision_ids:
-            raise ValueError('Indique target_tool pour ce formulaire métier. Pour une ambiguïté générale utilise choice ou text.')
+        elif any(not input_field(field.id) for field in self.fields):
+            # Scope limits which actions must wait, it does not bind an answer to an action.
+            raise ValueError('Utilise un identifiant de champ public. Les confirmations passent par le serveur.')
         return self
 
 

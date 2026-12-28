@@ -145,6 +145,26 @@ class RecoveryTests(TransactionTestCase):
         self.assertEqual(resume_interaction(key)['data']['arguments'], {'priority': 3})
         self.assertFalse(self.run.operations.exists())
 
+    def test_scoped_preference_form_is_an_answer_without_action_or_approval(self):
+        def ask(key):
+            return self.tool('ask_question_custom', kind='form', question='Tes jours préférés ?',
+                             scope='preferences', fields=[{'type': 'checkbox', 'id': key, 'label': 'Jours',
+                             'options': [{'value': d, 'label': d} for d in ('Lundi', 'Mercredi', 'Vendredi')]}])
+        for reserved in ('approved', 'confirm', 'task_id'):
+            self.assertEqual(ask(reserved)['cause'], 'invalid_arguments')
+        result = ask('days')
+        self.assertEqual(result['status'], 'waiting')
+        key = result['interaction_id']
+        with self.assertRaises(store.InvalidAnswer):
+            store.answer(self.user, key, {'fields': {'days': ['Samedi']}})
+        answer = {'fields': {'days': ['Lundi', 'Vendredi']}}
+        store.answer(self.user, key, answer)
+        data = resume_interaction(key)['data']
+        self.assertEqual(data['answer'], answer)
+        self.assertNotIn('arguments', data)
+        self.assertNotIn('target_tool', data)
+        self.assertFalse(self.run.operations.exists())
+
     def test_linked_time_range_maps_to_both_parameters(self):
         result = self.tool('ask_question_custom', kind='form', scope='calendar',
                            target_tool='schedule_task_at', question='Quand ?',

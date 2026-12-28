@@ -93,8 +93,10 @@ appelle ask_question_custom pour que l’utilisateur puisse répondre dans le fo
 Lie un formulaire métier à target_tool. Chaque id est un paramètre du schéma de cet outil,
 ou une plage time_range pour start_time et end_time. Les arguments rendus après réponse sont
 des données à compléter, jamais une autorisation. Utilise text ou choice pour lever un doute.
-Pose une question utile regroupant les champs manquants. Choix incomplets: form, radio et
-allow_other=true. Plus de quatre choix: question de tri. N'invente pas une date, une heure
+Pour une préférence ou une question sans action cible, omets target_tool quel que soit le domaine.
+Regroupe les champs manquants. Pour plusieurs réponses simultanées utilise form avec checkbox
+et 2 à 12 options distinctes. Pour un choix unique incomplet utilise radio avec allow_other=true.
+Au-delà de quatre alternatives exclusives, pose une question de tri. N'invente pas une date, une heure
 ou une cible. Une réponse humaine différée répond à l'appel précis auquel elle est rattachée.
 Demande seulement les données indispensables à l’outil. Un titre générique déjà fourni
 suffit : ne bloque pas l’action pour l’enrichir. Les champs optionnels de l’outil restent
