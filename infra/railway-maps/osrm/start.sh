@@ -32,5 +32,16 @@ chown -R nobody:nogroup "$graph"
 chmod u+rx "$graph"
 chmod u+r "$graph"/map.osrm.*
 echo "OSRM $graph starting on private port 5000"
+# Page the road network into memory before the first real request.
+(
+  for attempt in {1..30}; do
+    if curl -fgs --max-time 45 --noproxy '*' 'http://[::1]:5000/route/v1/driving/-71.069183,48.405959;-72.5018764,45.8864303?overview=false' | grep -q '"routes"'; then
+      echo "OSRM driving route ready"
+      exit 0
+    fi
+    sleep 2
+  done
+  echo "OSRM driving route warmup failed" >&2
+) &
 exec setpriv --reuid=nobody --regid=nogroup --clear-groups osrm-routed \
   --mmap=true --algorithm mld --ip :: --port 5000 --threads 3 --verbosity WARNING "$graph/map.osrm"

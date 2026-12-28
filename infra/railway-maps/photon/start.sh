@@ -23,6 +23,17 @@ fi
 echo "Photon $version starting on private port 2322"
 cd "$base"
 export HOME=/home/photon
+# Load the search indexes after every restart without using a customer query.
+(
+  for attempt in {1..60}; do
+    if curl -fgs --max-time 40 --noproxy '*' 'http://[::1]:2322/api/?q=Quebec&countrycode=ca&lang=fr&layer=city&limit=5' | grep -q '"geometry"'; then
+      echo "Photon city search ready"
+      exit 0
+    fi
+    sleep 3
+  done
+  echo "Photon city search warmup failed" >&2
+) &
 exec setpriv --reuid=photon --regid=photon --init-groups java \
   -XX:ActiveProcessorCount=3 -Xms384m -Xmx1536m -jar /opt/photon/photon.jar serve \
   -listen-ip :: -listen-port 2322
