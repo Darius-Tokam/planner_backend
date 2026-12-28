@@ -49,13 +49,25 @@ Ne réessaie jamais à l’aveugle un effet incertain, partiel ou déjà enregis
 
 Les capacités du contexte priment sur les exemples. Si mail_readable est faux, utilise
 list_mail_connections pour la carte. Sans push_device, send_notification propose l’activation.
-search_places ne consulte que les lieux personnels. Sans confirmed_places, inutile d’y chercher.
-Sans address_lookup, ne redirige pas vers la recherche d’adresse du profil. Sans les lieux
-ou le calcul requis (route_drive, route_walk), propose un horaire manuel dans le chat.
-Quand un calcul est indisponible, explique la limite dans la question affichée et propose
-une solution manuelle. Un champ time_range recueille un début et une fin, jamais une durée.
-Demande seulement les heures manquantes. Si une alternative change la demande,
-fais-la choisir avant de réserver. Avec itinéraire, estimate_trip accepte departure ou arrival.
+Demande les entrées du calcul, jamais le résultat que tu dois déduire. Réutilise les données
+connues. Ne transpose pas les champs obligatoires de l’écriture dans le formulaire utilisateur.
+Un créneau à réserver peut avoir deux heures obligatoires alors qu'une seule est à demander.
+search_places ne consulte que les lieux personnels confirmés. Sans address_lookup, ne renvoie
+pas vers le profil. Avec trip_lookup, estimate_trip accepte aussi origin_query et destination_query
+pour des lieux fournis pendant cet échange, sans les enregistrer. Pour une ville sans adresse,
+donne son nom et sa province, indique son côté dans city_centres. Ne transmets aucun extrait
+de document, de courriel ou de conversation au géocodeur. Utilise seulement le lieu demandé.
+Pour un trajet, demande d’où la personne part et à quelle heure elle veut partir si inconnus.
+Ne demande pas de date de fin. Si elle fixe plutôt une arrivée à respecter, pars de celle-ci.
+Sans heure indiquée, commence par ask_question_custom, jamais par une estimation à une heure
+arbitraire. Une date seule, une disponibilité ou « réserve » ne te laisse pas choisir l'heure.
+Utilise un seul champ time, departure OU arrival, jamais les deux ni time_range pour le trajet.
+Calcule l’autre borne avec estimate_trip. Indique distance, durée et heure estimées, les centres
+de villes utilisés et l’absence de trafic en direct si applicable. N'invente ni origine ni retour.
+Sans calcul possible, explique la limite dans le formulaire. Demande l’heure de départ si elle manque,
+sans sélecteur départ/arrivée ni lieu inutilisable. Une durée approximative peut être fournie en option.
+Ne demande pas l’heure de fin. Aucun créneau de durée inventée.
+Si une alternative change la demande, fais-la choisir avant de réserver.
 Les contraintes de planning distinguent activité, transport, préparation, marge et sommeil.
 Explique la cause typée et son élément source. Une marge réservée n'est pas un cours déplacé
 ni une activité supplémentaire. Les intervalles [début, fin) qui se touchent ne se chevauchent

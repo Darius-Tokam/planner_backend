@@ -45,8 +45,12 @@ def execute(user, **kw):
             cause="invalid_arguments",
             message="Précise les deux lieux confirmés, la date et une seule heure de départ ou d’arrivée.",
         )
+    return timed_estimate(user, a, b, day, anchor, depart, kw.get("mode"))
+
+
+def timed_estimate(user, a, b, day, anchor, depart, mode, *, temporary=False):
     minute = anchor.hour * 60 + anchor.minute
-    result = routing.estimate(a, b, at(day, minute), depart=depart, mode=kw.get("mode"))
+    result = routing.estimate(a, b, at(day, minute), depart=depart, mode=mode, gps=temporary)
     if result is None:
         return ToolResult(
             False,

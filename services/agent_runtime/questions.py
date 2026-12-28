@@ -83,7 +83,7 @@ def parameter_names(field_id, kind):
 def input_field(name):
     # IDs must come from a scoped lookup. Approval is a separate server interaction.
     return not name.startswith('_') and not name.endswith(('_id', '_ids')) and name not in {
-        'id', 'confirm', 'approved', 'depends_on', 'apply', 'box', 'decision_ids'}
+        'id', 'confirm', 'approved', 'depends_on', 'apply', 'box', 'decision_ids', 'time_source'}
 
 
 def answer_form(args):
@@ -113,6 +113,10 @@ def validate_bindings(question):
         raise ValueError('Le domaine du formulaire ne correspond pas à l’outil.')
     model = TOOL_MAP[name].Parametres
     properties = model.model_json_schema()['properties']
+    requested = {key for f in question.fields for key in parameter_names(f.id, f.type)}
+    for group in getattr(TOOL_MAP[name], 'EXCLUSIVE_INPUTS', ()):
+        if len(requested.intersection(group)) > 1:
+            raise ValueError('Demande un seul paramètre parmi ' + ', '.join(group) + '. Déduis le reste.')
     seen = set()
     for field in question.fields:
         for key in parameter_names(field.id, field.type):

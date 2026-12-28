@@ -1,5 +1,22 @@
 # Trajets de Planner V2 et V3
 
+## Trajets ponctuels du chat V3 sur OpenStreetMap
+
+La V3 peut estimer un trajet entre deux points canadiens fournis dans le chat, sans créer de lieu dans le profil. Elle peut aussi combiner un lieu personnel confirmé et une destination temporaire. Une municipalité donne une approximation entre centres. Un lieu ambigu appelle une précision. Le calcul prend soit un départ, soit une arrivée imposée. Le serveur vérifie la provenance de l’heure à partir des réponses ou d’une citation du message. L’interprétation d’une citation reste à la charge du modèle.
+
+Pour utiliser ses propres instances, configurer les services API et chat ainsi que les workers qui calculent les temps de route. Les URL de base excluent les chemins d’API, les identifiants et les paramètres. Utiliser HTTPS ou le réseau interne Railway.
+
+| Variable | Valeur |
+| --- | --- |
+| `PLANNER_ROUTING` | `osm` |
+| `PLANNER_PHOTON_URL` | Racine de [Photon](https://github.com/komoot/photon) avec les données canadiennes |
+| `PLANNER_OSRM_DRIVE_URL` | Racine d’[OSRM](https://github.com/Project-OSRM/osrm-backend) avec un graphe voiture couvrant les deux points |
+| `PLANNER_OSRM_WALK_URL` | Facultatif. Instance distincte avec un graphe piéton |
+
+OSRM estime la durée sans trafic en direct. Une instance absente, une recherche vide et une route introuvable ont des issues distinctes. Conserver les requêtes d’adresses et les coordonnées hors des journaux HTTP des services et des proxys. Les noms des lieux restent dans l’historique du chat. Les coordonnées temporaires ne rejoignent ni les arguments du modèle, ni le profil, ni le cache des trajets. Le choix d’adresse permanent dans le profil conserve son intégration Amazon.
+
+Avant ouverture, vérifier une recherche par ville, une ambiguïté, une route inexistante et les deux sens du calcul. Le mode local `osrm-test` avec DEBUG fait appel aux démonstrations publiques de Photon et d’OSRM pour quelques lieux publics. Il reste exclu en production. Les [conditions de Photon](https://github.com/komoot/photon#demo-server) et [celles du serveur OSRM](https://github.com/Project-OSRM/osrm-backend/wiki/Demo-server) ne permettent pas de les traiter comme services de production de Planner.
+
 ## Règles
 
 Les deux agents utilisent les mêmes outils `search_places`, `estimate_trip` et le moteur `services/scheduling/journeys.py`. Un lieu enregistré est propre au compte. Seul un lieu confirmé avec coordonnées entre dans les calculs. Le mode choisi pour la destination s’applique au segment entrant. Pour un retour demandé, le moteur utilise le mode du lieu de départ. Les activités à distance ne changent pas de lieu.

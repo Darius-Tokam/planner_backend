@@ -1,7 +1,4 @@
 """Account-scoped prerequisites. Never expose credentials or coordinates to the agent."""
-import os
-
-from django.conf import settings
 from django.db.models import Exists, Value
 
 from core.models import UserPlace
@@ -23,6 +20,8 @@ REQUIREMENTS = {
 
 
 def available(name, flags):
+    if name == 'estimate_trip' and flags.get('trip_lookup'):
+        return True
     key = REQUIREMENTS.get(name)
     return key is None or flags.get(key) is not False
 
@@ -36,10 +35,11 @@ def snapshot(user):
         mail_readable=Value(False) if user.profile.is_anonymous else Exists(boxes),
     ).get()
     aws = routing.enabled()
+    drive, walk = bool(routing.osrm_url('drive')), bool(routing.osrm_url('walk'))
     return {
         **flags, 'push_device': has_device(user), 'address_lookup': aws,
-        'route_drive': aws or (settings.DEBUG and os.getenv('PLANNER_ROUTING') == 'osrm-test'),
-        'route_walk': aws,
+        'trip_lookup': bool(routing.photon_url()) and (drive or walk),
+        'route_drive': aws or drive, 'route_walk': aws or walk,
     }
 
 
@@ -55,6 +55,8 @@ COLLECTIONS = {
 
 
 def read_outcome(tool, result):
+    if result.get('cause') == 'place_not_found':
+        return 'empty'
     if result.get('cause') in {'box_unavailable', 'route_unavailable', 'aucun_appareil',
                                'capability_unavailable', 'access_denied', 'ai_consent_required'}:
         return 'unavailable'

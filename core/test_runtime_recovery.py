@@ -1,11 +1,12 @@
 """Contract regressions for V3, across independent tool families."""
 import json
-from unittest.mock import patch
+import os
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from asgiref.sync import async_to_sync
 from django.contrib.auth import get_user_model
-from django.test import TransactionTestCase
+from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
 from pydantic_ai import DeferredToolRequests
 from pydantic_ai.messages import ToolReturnPart
@@ -193,6 +194,8 @@ class RecoveryTests(TransactionTestCase):
 
     @patch('services.routing.estimate', return_value={'minutes': 48, 'metres': 51000})
     def test_trip_accepts_departure_and_crosses_midnight(self, estimate):
+        self.run.prompt = 'Pars à 23:45.'
+        self.run.save(update_fields=['prompt'])
         a, b = [UserPlace.objects.create(user=self.user, name=n, confirmed=True) for n in ('A', 'B')]
         result = self.tool('estimate_trip', date='2027-01-02', origin_id=a.pk, destination_id=b.pk,
                            departure='23:45', mode='drive')
@@ -200,3 +203,98 @@ class RecoveryTests(TransactionTestCase):
         self.assertTrue(estimate.call_args.kwargs['depart'])
         self.assertEqual(result['data']['arrival'], '00:33')
         self.assertIn('2027-01-03', result['data']['arrive_at'])
+
+    @override_settings(DEBUG=False)
+    @patch.dict(os.environ, PLANNER_ROUTING='osm', PLANNER_PHOTON_URL='https://photon.komoot.io',
+                PLANNER_OSRM_DRIVE_URL='https://router.project-osrm.org')
+    def test_public_demo_hosts_are_not_production_fallbacks(self):
+        from services import routing
+        for mode in ('osm', 'osrm-test'):
+            with patch.dict(os.environ, PLANNER_ROUTING=mode):
+                self.assertIsNone(routing.photon_url())
+                self.assertIsNone(routing.osrm_url('drive'))
+
+    @patch.dict(os.environ, PLANNER_ROUTING='osm', PLANNER_PHOTON_URL='https://geo.example.test',
+                PLANNER_OSRM_DRIVE_URL='https://routes.example.test', PLANNER_OSRM_WALK_URL='')
+    @patch('services.routing.requests.get')
+    def test_departure_form_then_real_adapter_without_persisting_a_place(self, get):
+        from services.agent_runtime.capabilities import snapshot, available
+        flags = snapshot(self.user)
+        self.assertTrue(available('estimate_trip', flags))
+        self.assertFalse(flags['confirmed_places'])
+        self.assertFalse(flags['route_walk'])
+        args = dict(date='2027-01-02', origin_query='Saguenay', destination_query='Drummondville',
+                    departure='16:00', city_centres=['destination'])
+        self.assertFalse(self.tool('estimate_trip', **args)['repair']['executed'])
+        self.assertFalse(self.tool('estimate_trip', **args, time_source='16 h')['repair']['executed'])
+        self.assertFalse(self.run.operations.exists())
+        get.assert_not_called()
+        fields = [dict(type='time', id=name, label=name) for name in ('departure', 'arrival')]
+        def ask(fields):
+            return self.tool('ask_question_custom', kind='form', question='Tu pars quand ?',
+                             fields=fields, target_tool='estimate_trip')
+        self.assertEqual(ask(fields)['cause'], 'invalid_arguments')
+        question = ask(fields[:1])
+        store.answer(self.user, question['interaction_id'], {'fields': {'departure': '16:00'}})
+        self.assertEqual(resume_interaction(question['interaction_id'])['data']['arguments'], {'departure': '16:00'})
+        self.assertFalse(self.tool('estimate_trip', **{**args, 'departure': '09:00'})['repair']['executed'])
+        def response(payload):
+            return Mock(status_code=200, json=Mock(return_value=payload))
+        def feature(name, x, y, kind='city'):
+            return {'properties': {'name': name, 'type': kind, 'countrycode': 'CA', 'state': 'Québec'},
+                    'geometry': {'type': 'Point', 'coordinates': [x, y]}}
+        get.side_effect = [
+            response({'features': [feature('Saguenay', -71.07, 48.41)]}),
+            response({'features': [feature('Drummondville', -72.48, 45.88, 'house'),
+                                   feature('Drummondville', -72.50, 45.89)]}),
+            response({'code': 'Ok', 'routes': [{'duration': 16660, 'distance': 355879}]})]
+        result = execute_call(self.run.pk, 'public', 'estimate_trip', args)
+        self.assertTrue(result['success'], result)
+        self.assertEqual(result['data']['arrival'], '20:38')
+        self.assertEqual(result['data']['city_centres'], ['origin', 'destination'])
+        self.assertEqual(result['data']['metres'], 355879)
+        self.assertFalse(result['data']['traffic'])
+        self.assertEqual(get.call_args_list[1].kwargs['params']['layer'], 'city')
+        self.assertNotIn('layer', get.call_args_list[0].kwargs['params'])
+        self.assertIn('routes.example.test/route/v1/driving/-71.0700000,48.4100000;-72.5000000,45.8900000',
+                      get.call_args.args[0])
+        self.assertTrue(store.public_card(result)['osm'])
+        self.assertTrue(store.history_metadata(self.run)['runtime_receipts'][result['operation_id']]['osm'])
+        self.assertNotIn('latitude', json.dumps(result))
+        self.assertFalse(self.user.places.exists())
+        self.assertEqual(execute_call(self.run.pk, 'public', 'estimate_trip', args), result)
+        self.assertEqual(get.call_count, 3)
+
+    @patch.dict(os.environ, PLANNER_ROUTING='osm', PLANNER_OSRM_DRIVE_URL='https://routes.example.test')
+    @patch('services.routing.estimate')
+    @patch('services.routing.photon_search')
+    def test_ambiguous_absent_or_offline_locations_do_not_produce_a_duration(self, lookup, estimate):
+        self.run.prompt = 'Je dois arriver à midi.'
+        self.run.save(update_fields=['prompt'])
+        args = dict(date='2027-01-02', origin_query='Ville', destination_query='Centre',
+                    arrival='12:00', time_source='midi')
+        lookup.return_value = [dict(name=x, label=x, city=False) for x in ('A', 'B')]
+        result = self.tool('estimate_trip', **args)
+        self.assertEqual(result['cause'], 'ambiguous_place')
+        self.assertEqual(result['data']['choices'], ['A', 'B'])
+        lookup.return_value = []
+        self.assertEqual(self.tool('estimate_trip', **args)['outcome'], 'empty')
+        lookup.return_value = None
+        self.assertEqual(self.tool('estimate_trip', **args)['outcome'], 'unavailable')
+        estimate.assert_not_called()
+
+    @patch.dict(os.environ, PLANNER_ROUTING='osm', PLANNER_OSRM_DRIVE_URL='https://routes.example.test')
+    @patch('services.routing.estimate', return_value={'minutes': 278, 'metres': 355879, 'traffic': False})
+    @patch('services.routing.photon_search')
+    def test_arrival_deadline_computes_the_previous_day_with_no_reservation(self, lookup, estimate):
+        self.run.prompt = 'Arriver demain à 2 h.'
+        self.run.save(update_fields=['prompt'])
+        lookup.side_effect = [[dict(name=n, label=n, city=True, longitude=x, latitude=48.4)]
+                              for n, x in [('Ville 1', -71.07), ('Ville 2', -72.50)]]
+        result = self.tool('estimate_trip', date='2027-01-02', origin_query='Ville 1', destination_query='Ville 2',
+                           arrival='02:00', time_source='à 2 h')
+        self.assertTrue(result['success'], result)
+        self.assertFalse(estimate.call_args.kwargs['depart'])
+        self.assertTrue(result['data']['leave_at'].startswith('2027-01-01T21:22'))
+        self.assertEqual(result['data']['arrival'], '02:00')
+        self.assertFalse(self.run.operations.exclude(tool='estimate_trip').exists())

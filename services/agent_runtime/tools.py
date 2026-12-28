@@ -64,7 +64,7 @@ def arguments_for(name, arguments):
     except ValidationError as error:
         return None, failure('invalid_arguments', 'Corrige les champs invalides et rappelle l’outil.',
             {'fields': [{'path': list(e['loc']), 'type': e['type'],
-                         **({'constraint': e['msg'][:420]} if model is Question else {})}
+                         **({'constraint': e['msg'][:420]} if model is Question or name == 'estimate_trip' else {})}
                         for e in error.errors(include_input=False, include_url=False)[:8]]})
     validated.pop('confirm', None)
     if dependencies:
@@ -121,6 +121,8 @@ def _execute_call_db(run_id, call_id, name, arguments):
         return error
     if name == mail_sources.NAME:
         return _read_mail_source(run_id, call_id, args)
+    if name == 'estimate_trip':
+        return _read_trip(run_id, call_id, args)
     with transaction.atomic():
         run = AgentRun.objects.select_for_update().select_related('user').get(pk=run_id)
         if run.status == 'cancelled':
@@ -209,6 +211,31 @@ def _execute_call_db(run_id, call_id, name, arguments):
                 'targets': targets['targets']}, {'tool': name, 'arguments': args,
                 'signature': signature, 'snapshot': targets})
         return perform(run, call_id, name, args)
+
+
+def _read_trip(run_id, call_id, args):
+    """Keep map service latency outside account locks. Store only the route summary."""
+    from core.ai_consent import has_ai_consent
+    from . import trip
+    run = AgentRun.objects.select_related('user').get(pk=run_id)
+    if run.status == 'cancelled' or not has_ai_consent(run.user):
+        return failure('access_denied', 'Demande annulée ou consentement retiré.')
+    existing = run.operations.filter(tool_call_id=call_id).first()
+    if existing:
+        if existing.arguments_hash != store.digest({'tool': trip.NAME, 'arguments': args}):
+            return failure('call_identity_conflict', 'Cet identifiant appartient à un autre appel.')
+        return existing.result
+    if not trip.supplied_time(run, args):
+        return failure('invalid_arguments', 'Aucune source pour cette heure. Cite l’heure fournie dans time_source '
+                       'ou demande uniquement departure par ask_question_custom, sans deviner une heure de fin.')
+    result = trip.execute(run.user, **args)
+
+    def commit():
+        current = AgentRun.objects.select_related('user').get(pk=run_id)
+        if current.status == 'cancelled' or not has_ai_consent(current.user):
+            return failure('access_denied', 'Demande annulée ou consentement retiré.')
+        return result.to_dict()
+    return store.commit_operation(run_id, call_id, trip.NAME, args, commit)
 
 
 def _read_mail_source(run_id, call_id, args):
