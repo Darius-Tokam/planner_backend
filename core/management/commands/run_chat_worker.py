@@ -1,6 +1,7 @@
 """Run separately from Gunicorn. DBOS resumes committed workflows on restart."""
 import os
 import time
+from threading import Event
 
 from django.core.management.base import BaseCommand, CommandError
 from django.db import connection, close_old_connections
@@ -30,7 +31,13 @@ class Command(BaseCommand):
         DBOS.launch()
         queue = DBOS.register_queue('planner-v3', global_concurrency=4, worker_concurrency=4)
         self.stdout.write('Worker Planner v3 démarré.')
+        stop_mail = Event()
+        mail_thread = None
         try:
+            if not options['once'] and os.getenv('MAIL_SYNC_ENABLED') == '1':
+                from courriels.management.commands.sync_mail import start_background
+                mail_thread = start_background(stop_mail)
+                self.stdout.write('Mail sync enabled')
             while True:
                 close_old_connections()
                 expire_waiting()
@@ -50,4 +57,7 @@ class Command(BaseCommand):
         except KeyboardInterrupt:
             self.stdout.write('Arrêt du worker; les demandes restent persistées.')
         finally:
+            stop_mail.set()
+            if mail_thread:
+                mail_thread.join(timeout=5)
             DBOS.destroy()

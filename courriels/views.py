@@ -246,7 +246,7 @@ def overview(request):
     return {
         "count": waiting(user).count(),
         "boxes": [connection_info(b) for b in boxes],
-        "providers": {provider: enabled(provider) for provider in ("gmail", "outlook")},
+        "providers": {provider: enabled(provider, user.pk) for provider in ("gmail", "outlook")},
         "automation": os.getenv("MAIL_ENABLE_AUTO") == "1",
         "consent": bool(user.profile.ai_consent_at),
         "budgets": [
@@ -321,7 +321,7 @@ def manage(request, pk, action):
             raise Problem("Accorde le consentement IA dans le profil.", 403)
         elif action == "setup" and box.state != "expired":
             options = Options.model_validate(data["options"]).model_dump()
-            if not enabled(box.provider) or not settings.OPENAI_API_KEY:
+            if not enabled(box.provider, request.user.pk) or not settings.OPENAI_API_KEY:
                 raise Problem("Connexion ou analyse IA non configurée.", 503)
             scope = ("folders", "exclude", "days", "documents", "context")
             if box.state != "setup" and all(
