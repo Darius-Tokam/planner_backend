@@ -94,14 +94,39 @@ class WeatherTests(TransactionTestCase):
         self.assertEqual(self.lookup('Windsor', province='QC')['outcome'], 'empty')
         self.assertEqual(self.get.call_count, 1)
 
-    def test_unavailable_provider_replays_without_secrets_or_a_second_request(self):
+    def test_connection_timeout_uses_public_relay_and_reuses_it_for_the_station(self):
+        self.get.side_effect = [requests.ConnectTimeout(), response(self.cities),
+                                response({'properties': self.forecast})]
+        result = self.lookup(province='QC')
+        self.assertTrue(result['success'])
+        self.assertEqual([c.args[0] for c in self.get.call_args_list],
+                         [weather.URL, weather.RELAY + 'cities', weather.RELAY + 'qc-147'])
+        for c in self.get.call_args_list[1:]:
+            self.assertIsNone(c.kwargs['params'])
+            self.assertFalse(c.kwargs['allow_redirects'])
+        self.assertEqual(store.public_card(result)['weather_source'], 'eccc')
+
+    def test_down_relay_tries_direct_again_and_does_not_accept_other_stations(self):
+        cache.set(weather.PREFER_RELAY, True)
+        self.get.side_effect = [Mock(status_code=502), response(self.cities),
+                                response({'properties': {**self.forecast, 'identifier': 'qc-166'}})]
+        self.assertEqual(self.lookup()['cause'], 'weather_unavailable')
+        self.assertEqual([c.args[0] for c in self.get.call_args_list],
+                         [weather.RELAY + 'cities', weather.URL, weather.URL + '/qc-147'])
+
+    def test_rate_limit_does_not_trigger_another_request(self):
+        self.get.return_value = Mock(status_code=429)
+        self.assertEqual(self.lookup()['cause'], 'weather_unavailable')
+        self.assertEqual(self.get.call_count, 1)
+
+    def test_unavailable_provider_replays_without_secrets_or_extra_requests(self):
         self.get.side_effect = requests.Timeout('private debug string')
         first = execute_call(self.run.pk, 'call', weather.NAME, {'city': 'Montréal'})
         self.assertNotIn('private debug string', str(first))
         self.assertEqual(first['outcome'], 'unavailable')
         self.assertNotIn('weather_source', store.public_card(first))
         self.assertEqual(execute_call(self.run.pk, 'call', weather.NAME, {'city': 'Montréal'}), first)
-        self.assertEqual(self.get.call_count, 1)
+        self.assertEqual(self.get.call_count, 2)
 
     def test_missing_or_stale_forecasts_are_not_substituted_with_current_data(self):
         self.forecast['forecastGroup']['timestamp']['fr'] = '2026-12-20T00:00:00Z'
