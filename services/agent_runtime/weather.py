@@ -19,6 +19,8 @@ DESCRIPTION = (
     "dans les prochaines 24 h, forecast pour les prochains jours. Lecture seule."
 )
 URL = 'https://api.weather.gc.ca/collections/citypageweather-realtime/items'
+RELAY = 'https://planneria.app/api/weather/'
+PREFER_RELAY = 'weather:eccc:prefer_relay'
 SOURCE = 'Environnement et Changement climatique Canada'
 
 
@@ -32,21 +34,42 @@ class Parametres(BaseModel):
 PARAMETERS = Parametres.model_json_schema()
 
 
+def _download(site):
+    # Some worker networks time out connecting to ECCC. The alternate path serves
+    # the same public documents, never a user-supplied URL or a different forecast.
+    params = {'f': 'json'}
+    if not site:
+        params.update(properties='name.fr,name.en', skipGeometry='true', limit=2000)
+    direct = (URL + ('/' + site if site else ''), params)
+    relay = (RELAY + (site or 'cities'), None)
+    preferred, backup = (relay, direct) if cache.get(PREFER_RELAY) else (direct, relay)
+
+    def read(target):
+        url, query = target
+        response = requests.get(url, params=query,
+                                headers={'User-Agent': 'PlannerAI/1.0 (https://planneria.app)'},
+                                timeout=(2, 7 if target == relay else 5), allow_redirects=False)
+        if target == relay and response.status_code >= 500:
+            raise requests.ConnectionError('weather relay unavailable')
+        if response.status_code != 200:
+            raise ValueError('weather provider unavailable')
+        return response.json()
+
+    try:
+        return read(preferred)
+    except (requests.ConnectionError, requests.Timeout):
+        payload = read(backup)
+        cache.set(PREFER_RELAY, backup == relay, timeout=600)
+        return payload
+
+
 def _fetch(site=None):
     # Cache public documents only. Never send model text, GPS or account data.
     key = 'weather:eccc:v1:' + (site or 'cities')
     document = cache.get(key)
     if document is not None:
         return document
-    params = {'f': 'json'}
-    if not site:
-        params.update(properties='name.fr,name.en', skipGeometry='true', limit=2000)
-    response = requests.get(URL + ('/' + site if site else ''), params=params,
-                            headers={'User-Agent': 'PlannerAI/1.0 (https://planneria.app)'},
-                            timeout=(2, 5), allow_redirects=False)
-    if response.status_code != 200:
-        raise ValueError('weather provider unavailable')
-    payload = response.json()
+    payload = _download(site)
     if site:
         document = payload['properties']
         if document['identifier'] != site:
