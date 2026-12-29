@@ -25,6 +25,7 @@ CORE_TOOLS = frozenset({
     'list_tasks', 'create_task', 'update_task', 'complete_task', 'delete_task',
     'list_blocks', 'create_block', 'update_block', 'delete_block', 'schedule_task_at', 'replace_schedule',
     'get_today_schedule', 'get_week_schedule', 'find_free_slots', 'search_places', 'estimate_trip', 'get_weather',
+    'search_web',
     'list_goals', 'create_goal', 'update_goal', 'manage_reminder', 'list_reminders',
     'send_notification', 'read_planning_skill', 'ask_question_custom',
 })
@@ -254,7 +255,7 @@ def build_agent(model, *, durable=False):
 
         description = description_for(name)
         tool = Tool.from_schema(make_tool(name), name, description, schema_for(name), takes_ctx=True,
-                                sequential=name in policy.EFFECTS)
+                                sequential=name in policy.EFFECTS or name == 'search_web')
         tool.prepare = prepare
         tools.append(tool)
 

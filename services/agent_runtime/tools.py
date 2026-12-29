@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from core.models import AgentInteraction, AgentRun
 from .catalog import MAIL_TOOLS, TOOL_MAP
-from . import mail_sources, trip, weather
+from . import mail_sources, trip, weather, web_search
 from services.agent.tools.base import ToolResult
 from services.agent.tools import replace_schedule
 from services.agent_v2.registre import Registre
@@ -121,7 +121,7 @@ def _execute_call_db(run_id, call_id, name, arguments):
         return error
     if name == mail_sources.NAME:
         return _read_mail_source(run_id, call_id, args)
-    if name in (trip.NAME, weather.NAME):
+    if name in (trip.NAME, weather.NAME, web_search.NAME):
         return _external_read(run_id, call_id, name, args)
     with transaction.atomic():
         run = AgentRun.objects.select_for_update().select_related('user').get(pk=run_id)
@@ -227,7 +227,10 @@ def _external_read(run_id, call_id, name, args):
     if name == trip.NAME and not trip.supplied_time(run, args):
         return failure('invalid_arguments', 'Aucune source pour cette heure. Cite l’heure fournie dans time_source '
                        'ou demande uniquement departure par ask_question_custom, sans deviner une heure de fin.')
-    result = TOOL_MAP[name].execute(run.user, **args)
+    if name == web_search.NAME:
+        result = web_search.execute(run, **args)
+    else:
+        result = TOOL_MAP[name].execute(run.user, **args)
 
     def commit():
         current = AgentRun.objects.select_related('user').get(pk=run_id)

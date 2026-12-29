@@ -58,6 +58,10 @@ def public_card(result):
         card['step'] = item
     if result.get('tool') == 'get_weather' and result.get('success'):
         card['weather_source'] = 'eccc'
+    if result.get('tool') == 'search_web' and result.get('success'):
+        sources = (result.get('data') or {}).get('results', [])
+        if sources:
+            card['web_sources'] = [{'title': row['title'], 'url': row['url']} for row in sources]
     if result.get('tool') == 'estimate_trip':
         data = result.get('data') or {}
         if data.get('attribution') or data.get('provider') == 'OSRM · OpenStreetMap':
@@ -122,7 +126,7 @@ def history_metadata(run, error=None):
             mail = {'mail_card': public['mail_card']}
         receipt = result.get('receipt') or {}
         if not receipt and result.get('success') is not False and not any(
-                public.get(key) for key in ('osm', 'trip', 'weather_source')):
+                public.get(key) for key in ('osm', 'trip', 'weather_source', 'web_sources')):
             continue
         cards[str(pk)] = {**public, 'operation_id': str(pk)}
     return {'runtime_receipts': cards, 'runtime_error': error, 'activation_notifications': activation,

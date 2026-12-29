@@ -294,6 +294,7 @@ def _openai_key():
 
 LLM_PROVIDER = 'gemini' if _EN_TEST else os.getenv('LLM_PROVIDER', 'gemini').lower()
 OPENAI_API_KEY = _openai_key()
+SERPER_API_KEY = '' if _EN_TEST else os.getenv('SERPER_API_KEY', '').strip()
 OPENAI_MODEL = os.getenv('OPENAI_MODEL', 'gpt-5.5')
 OPENAI_API_BASE = 'https://api.openai.com/v1'
 PLANNER_RUNTIME_MODEL = (OPENAI_MODEL if LLM_PROVIDER == 'openai'
