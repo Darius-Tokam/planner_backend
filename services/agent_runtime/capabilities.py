@@ -1,4 +1,5 @@
 """Account-scoped prerequisites. Never expose credentials or coordinates to the agent."""
+from django.conf import settings
 from django.db.models import Exists, Value
 
 from core.models import UserPlace
@@ -11,6 +12,7 @@ from services.notification_delivery import has_device
 # Only restrict direct actions without a useful fallback. Status/connection
 # cards must remain reachable even when the corresponding service is offline.
 REQUIREMENTS = {
+    'search_web': 'web_search',
     'estimate_trip': 'confirmed_places',
     'search_mail': 'mail_readable', 'search_mail_sources': 'mail_readable',
     'list_mail_proposals': 'mail_readable', 'read_mail_evidence': 'mail_readable',
@@ -38,6 +40,7 @@ def snapshot(user):
     drive, walk = bool(routing.osrm_url('drive')), bool(routing.osrm_url('walk'))
     return {
         **flags, 'push_device': has_device(user), 'address_lookup': aws,
+        'web_search': bool(settings.SERPER_API_KEY),
         'trip_lookup': bool(routing.photon_url()) and (drive or walk),
         'route_drive': aws or drive, 'route_walk': aws or walk,
     }
@@ -46,6 +49,7 @@ def snapshot(user):
 # The primary collection is part of the tool's contract. An empty calendar or
 # a zero balance can be an informative aggregate, not an unsuccessful search.
 COLLECTIONS = {
+    'search_web': 'results',
     'list_tasks': 'tasks', 'list_goals': 'goals', 'list_blocks': 'blocks',
     'list_reminders': 'reminders', 'list_recurrences': 'series',
     'search_places': 'places', 'find_free_slots': 'free_slots',
@@ -57,7 +61,8 @@ COLLECTIONS = {
 def read_outcome(tool, result):
     if result.get('cause') == 'place_not_found':
         return 'empty'
-    if result.get('cause') in {'box_unavailable', 'route_unavailable', 'aucun_appareil',
+    if result.get('cause') in {'box_unavailable', 'route_unavailable', 'weather_unavailable', 'aucun_appareil',
+                               'search_unavailable', 'search_limit',
                                'capability_unavailable', 'access_denied', 'ai_consent_required'}:
         return 'unavailable'
     key = COLLECTIONS.get(tool)
