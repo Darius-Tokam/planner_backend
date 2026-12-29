@@ -57,7 +57,7 @@ COLLECTIONS = {
 def read_outcome(tool, result):
     if result.get('cause') == 'place_not_found':
         return 'empty'
-    if result.get('cause') in {'box_unavailable', 'route_unavailable', 'aucun_appareil',
+    if result.get('cause') in {'box_unavailable', 'route_unavailable', 'weather_unavailable', 'aucun_appareil',
                                'capability_unavailable', 'access_denied', 'ai_consent_required'}:
         return 'unavailable'
     key = COLLECTIONS.get(tool)

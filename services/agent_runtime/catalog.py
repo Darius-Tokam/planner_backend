@@ -1,9 +1,10 @@
 """Runtime-only extensions keep the legacy tool catalogue unchanged."""
 from services.agent.tools import TOOL_MAP as LEGACY_TOOLS
-from . import import_document, mail_sources, trip
+from . import import_document, mail_sources, trip, weather
 from services.agent.tools.mail import NAMES as MAIL_NAMES
 
-TOOL_MAP = {**LEGACY_TOOLS, 'import_document': import_document, mail_sources.NAME: mail_sources, trip.NAME: trip}
+TOOL_MAP = {**LEGACY_TOOLS, 'import_document': import_document, mail_sources.NAME: mail_sources,
+            trip.NAME: trip, weather.NAME: weather}
 MAIL_TOOLS = frozenset((*MAIL_NAMES, mail_sources.NAME))
 
 # Adapt legacy contracts once for both discovery and direct calls.

@@ -24,7 +24,7 @@ CORE_TOOLS = frozenset({
     'list_mail_connections', 'list_mail_proposals', 'search_mail', 'search_mail_sources',
     'list_tasks', 'create_task', 'update_task', 'complete_task', 'delete_task',
     'list_blocks', 'create_block', 'update_block', 'delete_block', 'schedule_task_at', 'replace_schedule',
-    'get_today_schedule', 'get_week_schedule', 'find_free_slots', 'search_places', 'estimate_trip',
+    'get_today_schedule', 'get_week_schedule', 'find_free_slots', 'search_places', 'estimate_trip', 'get_weather',
     'list_goals', 'create_goal', 'update_goal', 'manage_reminder', 'list_reminders',
     'send_notification', 'read_planning_skill', 'ask_question_custom',
 })
