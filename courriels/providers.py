@@ -69,6 +69,22 @@ def digest(value):
     ).hexdigest()
 
 
+def account_allowed(provider, user_id):
+    """Gate the production pilot by authenticated Planner account, never by request data."""
+    if provider != "gmail":
+        return True
+    rollout = os.getenv("MAIL_GMAIL_PILOT_IDS")
+    if rollout is None:
+        # Local test clients have their own Google project. Fail closed on Railway.
+        return not os.getenv("RAILWAY_ENVIRONMENT_ID")
+    return rollout == "all" or (user_id is not None and str(user_id) in rollout.split(","))
+
+
+def require_account(provider, user_id):
+    if not account_allowed(provider, user_id):
+        raise Problem("Gmail n’est pas encore disponible pour ce compte Planner.", 403)
+
+
 def config(provider):
     if provider not in CONFIG:
         raise Problem("Fournisseur inconnu.")
@@ -142,6 +158,7 @@ def api(method, url, token=None, **opts):
 
 
 def begin(user, provider, target=None):
+    require_account(provider, user.pk)
     conf = config(provider)
     state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(64)
     challenge = (
@@ -188,9 +205,14 @@ def finish(provider, state, code):
             )
             .first()
         )
-        if not link or not code:
+        if not link:
             raise Problem("Demande expirée ou refusée.")
         link.delete()
+    if not code:
+        raise Problem("Demande expirée ou refusée.")
+    require_account(provider, link.user_id)
+    if not link.user.profile.ai_consent_at or link.user.profile.is_anonymous:
+        raise Problem("Vérifie ton consentement dans Planner.", 403)
     tokens = api(
         "POST",
         CONFIG[provider][1],
@@ -241,6 +263,7 @@ def finish(provider, state, code):
 
 
 def access(box, *, persist=True):
+    require_account(box.provider, box.user_id)
     try:
         response = api(
             "POST",

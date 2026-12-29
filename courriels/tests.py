@@ -341,6 +341,69 @@ class MailTests(TestCase):
             with self.assertRaises(Problem):
                 finish("gmail", values["state"][0], "stub")
 
+    def test_gmail_pilot_matches_chat_and_profile_and_blocks_other_accounts(self):
+        from .access import describe
+        from .providers import access
+
+        with patch.dict(os.environ, MAIL_GMAIL_PILOT_IDS=str(self.other.pk)):
+            self.assertFalse(self.api.get("/api/mail/connections/").json()["providers"]["gmail"])
+            self.assertFalse(describe(self.u)["providers"]["gmail"])
+            self.assertFalse(describe(self.u)["connections"])
+            self.assertEqual(self.post("connections/start", {"provider": "gmail"}).status_code, 403)
+            with patch("courriels.providers.api") as remote:
+                with self.assertRaises(Problem):
+                    access(self.box)
+                remote.assert_not_called()
+            self.api.force_authenticate(self.other)
+            self.assertTrue(self.api.get("/api/mail/connections/").json()["providers"]["gmail"])
+            self.assertTrue(describe(self.other)["providers"]["gmail"])
+            self.assertEqual(self.post("connections/start", {"provider": "gmail"}).status_code, 200)
+
+    def test_railway_without_pilot_is_closed_and_refusal_invalidates_oauth(self):
+        from .providers import account_allowed
+
+        with patch.dict(os.environ, RAILWAY_ENVIRONMENT_ID="production"):
+            os.environ.pop("MAIL_GMAIL_PILOT_IDS", None)
+            self.assertFalse(account_allowed("gmail", self.u.pk))
+        state = parse_qs(urlsplit(begin(self.u, "gmail")).query)["state"][0]
+        with patch("courriels.providers.api") as remote:
+            with self.assertRaises(Problem):
+                finish("gmail", state, "")
+            with self.assertRaises(Problem):
+                finish("gmail", state, "replayed")
+            remote.assert_not_called()
+
+    def test_gmail_rechecks_pilot_and_ai_consent_on_callback(self):
+        with patch("courriels.providers.api") as remote:
+            state = parse_qs(urlsplit(begin(self.u, "gmail")).query)["state"][0]
+            with patch.dict(os.environ, MAIL_GMAIL_PILOT_IDS=""):
+                with self.assertRaises(Problem):
+                    finish("gmail", state, "code")
+            state = parse_qs(urlsplit(begin(self.u, "gmail")).query)["state"][0]
+            self.u.profile.ai_consent_at = None
+            self.u.profile.save()
+            with self.assertRaises(Problem):
+                finish("gmail", state, "code")
+            remote.assert_not_called()
+
+    def test_mail_loop_survives_transient_errors_and_closes_its_connection(self):
+        from threading import Event
+        from .management.commands import sync_mail
+
+        stop = Event()
+        with (patch.object(sync_mail, "tick", side_effect=[RuntimeError("not public"), None]) as tick_mock,
+              patch.object(sync_mail, "close_old_connections"),
+              patch.object(sync_mail, "connections") as db,
+              patch.object(stop, "wait") as wait,
+              self.assertLogs(sync_mail.__name__, level="ERROR") as logs):
+            wait.side_effect = lambda seconds: stop.set() if tick_mock.call_count == 2 else None
+            thread = sync_mail.start_background(stop)
+            thread.join(timeout=2)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(tick_mock.call_count, 2)
+            self.assertNotIn("not public", str(logs.output))
+            db.close_all.assert_called_once()
+
     def test_google_exclusion_blocks_before_body(self):
         self.box.options["exclude"] = ["secret@example.test"]
         with (

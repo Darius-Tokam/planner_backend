@@ -7,8 +7,9 @@ from .models import Connection
 READABLE = ("active", "import", "review")
 
 
-def configured(provider):
+def configured(provider, user_id=None):
     try:
+        providers.require_account(provider, user_id)
         providers.config(provider)
         providers.cipher()
         return True
@@ -80,7 +81,7 @@ def describe(user, provider=None, verify=False):
     boxes = Connection.objects.filter(user=user).order_by("since")
     if provider:
         boxes = boxes.filter(provider=provider)
-    entries = [inspect(box, verify) for box in boxes]
+    entries = [inspect(box, verify) for box in boxes if providers.account_allowed(box.provider, user.pk)]
     states = {
         x["state"] if x["state"] in ("expired", "unknown") else "connected"
         for x in entries
@@ -97,7 +98,7 @@ def describe(user, provider=None, verify=False):
         connections=entries,
         mail_card=card,
         providers={
-            p: configured(p) for p in providers.CONFIG if not provider or p == provider
+            p: configured(p, user.pk) for p in providers.CONFIG if not provider or p == provider
         },
         checked_at=timezone.now().isoformat(),
     )
