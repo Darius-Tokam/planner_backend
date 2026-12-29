@@ -110,7 +110,7 @@ def execute(user, **args):
             centres.append(which)
     depart = bool(args.get("departure"))
     anchor = time.fromisoformat(args["departure" if depart else "arrival"])
-    result = estimate_trip.timed_estimate(user, *places, date.fromisoformat(args["date"]), anchor,
+    result = estimate_trip.timed_estimate(*places, date.fromisoformat(args["date"]), anchor,
                                          depart, mode, temporary=True)
     if result.success:
         result.data.update(city_centres=centres, temporary=True, attribution="© les contributeurs d’OpenStreetMap")

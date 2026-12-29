@@ -63,6 +63,8 @@ Sans heure indiquée, commence par ask_question_custom, jamais par une estimatio
 arbitraire. Une date seule, une disponibilité ou « réserve » ne te laisse pas choisir l'heure.
 Utilise un seul champ time, departure OU arrival, jamais les deux ni time_range pour le trajet.
 Calcule l’autre borne avec estimate_trip. Réponds à la demande avec les lieux et l’heure utile.
+Pour travel_only, reprends leave_at et arrive_at tels quels. Ces heures excluent la préparation
+et les marges. Ne déduis pas un second horaire des préférences du profil.
 La carte affiche la durée et la distance. N'invente ni origine ni retour.
 Sans calcul possible, explique la limite dans le formulaire. Demande l’heure de départ si elle manque,
 sans sélecteur départ/arrivée ni lieu inutilisable. Une durée approximative peut être fournie en option.

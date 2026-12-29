@@ -75,11 +75,19 @@ def photon_search(query, *, city_only=False):
         params = {"q": query, "lang": "fr", "limit": 5, "countrycode": "ca"}
         if city_only:
             params["layer"] = "city"
-        response = requests.get(
-            base + "/api/", params=params,
-            headers={"User-Agent": "PlannerAI/1.0 (https://planneria.app)"},
-            allow_redirects=False, timeout=(2, 4),
-        )
+        def search(timeout):
+            return requests.get(
+                base + "/api/", params=params,
+                headers={"User-Agent": "PlannerAI/1.0 (https://planneria.app)"},
+                allow_redirects=False, timeout=timeout,
+            )
+
+        try:
+            response = search((2, 4))
+        except requests.ReadTimeout:
+            # A cold index can finish warming just after the first read deadline.
+            # Bound the extra wait and never retry other failures or HTTP errors.
+            response = search((1, 1.5))
         if response.status_code != 200:
             return None
         rows = []
