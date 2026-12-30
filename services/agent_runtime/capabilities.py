@@ -13,6 +13,7 @@ from services.notification_delivery import has_device
 # cards must remain reachable even when the corresponding service is offline.
 REQUIREMENTS = {
     'search_web': 'web_search',
+    'lookup_places': 'place_lookup',
     'estimate_trip': 'confirmed_places',
     'search_mail': 'mail_readable', 'search_mail_sources': 'mail_readable',
     'list_mail_proposals': 'mail_readable', 'read_mail_evidence': 'mail_readable',
@@ -39,7 +40,8 @@ def snapshot(user):
     aws = routing.enabled()
     drive, walk = bool(routing.osrm_url('drive')), bool(routing.osrm_url('walk'))
     return {
-        **flags, 'push_device': has_device(user), 'address_lookup': aws,
+        **flags, 'push_device': has_device(user), 'profile_address_lookup': aws,
+        'place_lookup': bool(routing.photon_url()),
         'web_search': bool(settings.SERPER_API_KEY),
         'trip_lookup': bool(routing.photon_url()) and (drive or walk),
         'route_drive': aws or drive, 'route_walk': aws or walk,
@@ -49,6 +51,7 @@ def snapshot(user):
 # The primary collection is part of the tool's contract. An empty calendar or
 # a zero balance can be an informative aggregate, not an unsuccessful search.
 COLLECTIONS = {
+    'lookup_places': 'candidates',
     'search_web': 'results',
     'list_tasks': 'tasks', 'list_goals': 'goals', 'list_blocks': 'blocks',
     'list_reminders': 'reminders', 'list_recurrences': 'series',
@@ -61,13 +64,13 @@ COLLECTIONS = {
 def read_outcome(tool, result):
     if result.get('cause') == 'place_not_found':
         return 'empty'
-    if result.get('cause') in {'box_unavailable', 'route_unavailable', 'weather_unavailable', 'aucun_appareil',
+    if result.get('cause') in {'provider_error', 'box_unavailable', 'route_unavailable', 'weather_unavailable', 'aucun_appareil',
                                'search_unavailable', 'search_limit',
                                'capability_unavailable', 'access_denied', 'ai_consent_required'}:
         return 'unavailable'
     key = COLLECTIONS.get(tool)
     data = result.get('data')
-    if key and isinstance(data, dict) and data.get('partial') is True:
+    if isinstance(data, dict) and data.get('partial') is True:
         return 'partial'
     if key and result.get('success') is True and isinstance(data, dict) and data.get(key) == []:
         return 'empty'

@@ -1,4 +1,5 @@
 import copy
+import logging
 from uuid import UUID
 from datetime import timedelta
 
@@ -10,7 +11,7 @@ from pydantic import ValidationError
 
 from core.models import AgentInteraction, AgentRun
 from .catalog import MAIL_TOOLS, TOOL_MAP
-from . import mail_sources, trip, weather, web_search
+from . import mail_sources, places, trip, weather, web_search
 from services.agent.tools.base import ToolResult
 from services.agent.tools import replace_schedule
 from services.agent_v2.registre import Registre
@@ -87,14 +88,39 @@ def defer(run, call_id, kind, question, prepared=None):
     return result
 
 
-def execute_call(run_id, call_id, name, arguments):
+def recheck_read(run_id, call_id, operation_id):
+    """Reissue a saved read with fresh guards. The model cannot override any argument."""
+    from .capabilities import available, snapshot
+    from core.models import AgentOperation
+    try:
+        ref = UUID(str(operation_id))
+    except (ValueError, TypeError):
+        return failure('invalid_reference', 'Référence de lecture invalide.')
+    run = AgentRun.objects.select_related('user').get(pk=run_id)
+    source = AgentOperation.objects.filter(pk=ref, run__user_id=run.user_id,
+        run__conversation_id=run.conversation_id, run__created_at__lte=run.created_at).first()
+    if source is None:
+        return failure('result_not_found', 'Lecture absente de ce fil.')
+    name = source.tool
+    if (name not in TOOL_MAP or name in policy.EXCLUDED or name in policy.EFFECTS
+            or name == 'ask_question_custom' or source.result.get('receipt')
+            or source.result.get('access', 'read') != 'read'):
+        return failure('not_a_read', 'Aucun effet rejoué. Vérifie la cible avec une lecture.')
+    if not available(name, snapshot(run.user)):
+        return failure('capability_unavailable', 'Accès actuellement indisponible pour cette lecture.')
+    if name == mail_sources.NAME and not mail_sources.current(run.user, source.result.get('_mail_versions', [])):
+        return failure('box_unavailable', 'Accès modifié. Revérifie la boîte.')
+    return execute_call(run_id, call_id, name, source.arguments, source=source)
+
+
+def execute_call(run_id, call_id, name, arguments, *, source=None):
     from .progress import update
     update(run_id, call_id, name, 'running')
-    result = _execute_call_db(run_id, call_id, name, arguments)
+    result = _execute_call_db(run_id, call_id, name, arguments, source=source)
     if result.get('status') == 'waiting':
         update(run_id, call_id, name, 'waiting')
     if result.get('success') is False and 'operation_id' not in result:
-        # Only validation before execution is eligible for automatic repair.
+        # The model sees precisely which calls never reached execution.
         if result.get('cause') in {'invalid_arguments', 'invalid_decision'}:
             result['repair'] = {'tool': name, 'executed': False,
                 'instruction': 'Corrige cet appel ou demande le renseignement manquant. Ne rejoue aucun effet.'}
@@ -113,7 +139,7 @@ def finish_delivery(result):
     return result
 
 
-def _execute_call_db(run_id, call_id, name, arguments):
+def _execute_call_db(run_id, call_id, name, arguments, *, source=None):
     if name not in TOOL_MAP or name in policy.EXCLUDED:
         return failure('unknown_tool', 'Cet outil n’est pas disponible. Consulte le catalogue.')
     args, error = arguments_for(name, arguments)
@@ -121,8 +147,8 @@ def _execute_call_db(run_id, call_id, name, arguments):
         return error
     if name == mail_sources.NAME:
         return _read_mail_source(run_id, call_id, args)
-    if name in (trip.NAME, weather.NAME, web_search.NAME):
-        return _external_read(run_id, call_id, name, args)
+    if name in (trip.NAME, weather.NAME, web_search.NAME, places.NAME):
+        return _external_read(run_id, call_id, name, args, source=source)
     with transaction.atomic():
         run = AgentRun.objects.select_for_update().select_related('user').get(pk=run_id)
         if run.status == 'cancelled':
@@ -213,7 +239,7 @@ def _execute_call_db(run_id, call_id, name, arguments):
         return perform(run, call_id, name, args)
 
 
-def _external_read(run_id, call_id, name, args):
+def _external_read(run_id, call_id, name, args, *, source=None):
     """Run public data lookups outside account locks. Recheck consent before saving."""
     from core.ai_consent import has_ai_consent
     run = AgentRun.objects.select_related('user').get(pk=run_id)
@@ -224,13 +250,12 @@ def _external_read(run_id, call_id, name, args):
         if existing.arguments_hash != store.digest({'tool': name, 'arguments': args}):
             return failure('call_identity_conflict', 'Cet identifiant appartient à un autre appel.')
         return existing.result
-    if name == trip.NAME and not trip.supplied_time(run, args):
+    # A recheck reuses the exact time already validated in the original operation.
+    if name == trip.NAME and source is None and not trip.supplied_time(run, args):
         return failure('invalid_arguments', 'Aucune source pour cette heure. Cite l’heure fournie dans time_source '
                        'ou demande uniquement departure par ask_question_custom, sans deviner une heure de fin.')
-    if name == web_search.NAME:
-        result = web_search.execute(run, **args)
-    else:
-        result = TOOL_MAP[name].execute(run.user, **args)
+    result = read_provider(name, lambda: web_search.execute(run, **args) if name == web_search.NAME
+                           else TOOL_MAP[name].execute(run.user, **args))
 
     def commit():
         current = AgentRun.objects.select_related('user').get(pk=run_id)
@@ -238,6 +263,15 @@ def _external_read(run_id, call_id, name, args):
             return failure('access_denied', 'Demande annulée ou consentement retiré.')
         return result.to_dict()
     return store.commit_operation(run_id, call_id, name, args, commit)
+
+
+def read_provider(name, read):
+    """Isolate the read only. Consent checks, commit and all effects stay outside."""
+    try:
+        return read()
+    except Exception as exc:
+        logging.getLogger(__name__).warning('external read failed tool=%s type=%s', name, type(exc).__name__)
+        return ToolResult(False, cause='provider_error', message="La lecture a échoué lors de cet appel.")
 
 
 def _read_mail_source(run_id, call_id, args):
@@ -254,7 +288,8 @@ def _read_mail_source(run_id, call_id, args):
         if not mail_sources.current(run.user, existing.result.get('_mail_versions', [])):
             return mail_sources.unavailable().to_dict()
         return {k: v for k, v in existing.result.items() if k != '_mail_versions'}
-    result, versions = mail_sources.lookup(run.user, mail_sources.Parametres.model_validate(args))
+    read = read_provider(mail_sources.NAME, lambda: mail_sources.lookup(run.user, mail_sources.Parametres.model_validate(args)))
+    result, versions = (read, []) if isinstance(read, ToolResult) else read
     def commit():
         if AgentRun.objects.filter(pk=run_id, status='cancelled').exists() or not mail_sources.current(run.user, versions):
             return mail_sources.unavailable().to_dict()

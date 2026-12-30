@@ -107,7 +107,11 @@ def photon_search(query, *, city_only=False):
             city = info.get("type") == "city"
             if city_only and not city:
                 continue
-            rows.append(dict(label=label, name=name, city=city, latitude=lat, longitude=lon))
+            # A name alone cannot distinguish a district from a homonymous feature.
+            rows.append(dict(label=label, name=name, city=city, latitude=lat, longitude=lon,
+                             kind=info.get("type"), feature=info.get("osm_value"),
+                             municipality=info.get("city"), region=info.get("state"),
+                             osm_type=info.get("osm_type"), osm_id=info.get("osm_id")))
         return rows
     except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as exc:
         log.warning("Place lookup failed (%s)", type(exc).__name__)
