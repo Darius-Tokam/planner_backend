@@ -16,16 +16,16 @@ from .catalog import TOOL_MAP, description_for
 from .capabilities import available
 from . import policy, store
 from .prompts import SYSTEM
-from .tools import execute_call, schema_for, failure
+from .tools import execute_call, schema_for, failure, recheck_read
 from .decision import (DecisionModel, decision_pending, waits_for_question, can_report_options,
-                       repair_targets, previous_effect)
+                       previous_effect)
 
 CORE_TOOLS = frozenset({
     'list_mail_connections', 'list_mail_proposals', 'search_mail', 'search_mail_sources',
     'list_tasks', 'create_task', 'update_task', 'complete_task', 'delete_task',
     'list_blocks', 'create_block', 'update_block', 'delete_block', 'schedule_task_at', 'replace_schedule',
     'get_today_schedule', 'get_week_schedule', 'find_free_slots', 'search_places', 'estimate_trip', 'get_weather',
-    'search_web',
+    'search_web', 'lookup_places',
     'list_goals', 'create_goal', 'update_goal', 'manage_reminder', 'list_reminders',
     'send_notification', 'read_planning_skill', 'ask_question_custom',
 })
@@ -48,7 +48,7 @@ def compact_result(result):
     if len(json.dumps(result, default=str)) <= 16000 or not result.get('operation_id'):
         return result
     data = result.get('data') or {}
-    compact = {k: result[k] for k in ('operation_id', 'tool', 'success', 'cause', 'issue',
+    compact = {k: result[k] for k in ('operation_id', 'tool', 'success', 'cause', 'issue', 'access', 'observed_at',
                'requires_user_decision', 'notification_activation_required', 'outcome') if k in result}
     if result.get('receipt'):
         receipt = result['receipt']
@@ -100,6 +100,11 @@ def bounded_page(value, offset, limit, path=()):
 @DBOS.step(name='planner.v3.tool', retries_allowed=False)
 def durable_tool(run_id, call_id, name, arguments):
     return execute_call(run_id, call_id, name, arguments)
+
+
+@DBOS.step(name='planner.v3.recheck', retries_allowed=False)
+def durable_recheck(run_id, call_id, operation_id):
+    return recheck_read(run_id, call_id, operation_id)
 
 
 @DBOS.step(name='planner.v3.plan_steps', retries_allowed=False)
@@ -169,7 +174,7 @@ def _read_turn(run_id, previous_id, field, offset, limit):
     if previous is None or field not in ('prompt', 'answer', 'operations'):
         return failure('turn_not_found', 'Demande ou champ absent de cette conversation.')
     value = (previous.prompt if field == 'prompt' else previous.result.get('message', '') if field == 'answer'
-             else [{'operation_id': str(op.pk), 'tool': op.tool} for op in previous.operations.order_by('created_at')])
+             else [store.observation(op) for op in previous.operations.order_by('created_at')])
     return bounded_page(value, offset, limit)
 
 
@@ -185,9 +190,8 @@ def durable_read_result(*args):
 
 async def stream_events(ctx, stream):
     deps = ctx.deps
-    # Never publish a rejected draft while the protocol is asking for a tool.
-    # Normal answers continue streaming token by token.
-    repairing = bool(repair_targets(ctx.messages))
+    # Only a pending human authorization can make a draft ineligible for publication.
+    awaiting_choice = decision_pending(ctx.messages) and not can_report_options(ctx.messages)
     prefix = deps.request_key or f'{deps.invocation_id}:{ctx.run_step}'
     texts, published, last = {}, {}, 0.0
 
@@ -204,7 +208,7 @@ async def stream_events(ctx, stream):
         published[index], last = text, now
 
     async for event in stream:
-        if repairing:
+        if awaiting_choice:
             continue
         if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
             texts[event.index] = event.part.content
@@ -224,12 +228,8 @@ def build_agent(model, *, durable=False):
 
         def make_tool(tool_name):
             async def invoke(ctx, **arguments):
-                if tool_name in policy.EFFECTS:
-                    repair = repair_targets(ctx.messages)
-                    if repair and tool_name not in repair:
-                        return failure('repair_pending', 'Termine la correction avant une autre modification.')
-                    if repair and (prior := previous_effect(ctx.messages, tool_name, arguments)):
-                        return {**prior, 'already_processed': True}
+                if tool_name in policy.EFFECTS and (prior := previous_effect(ctx.messages, tool_name, arguments)):
+                    return {**prior, 'already_processed': True}
                 if waits_for_question(ctx.messages, tool_name, arguments):
                     return failure('clarification_pending', 'Attends la réponse à la question liée à cette action.')
                 fn = durable_tool if ctx.deps.durable else execute_call
@@ -283,6 +283,11 @@ def build_agent(model, *, durable=False):
         fn = durable_earlier_turns if ctx.deps.durable else _earlier_turns
         return await sync_to_async(fn)(ctx.deps.run_id, offset)
 
+    async def verify_read(ctx, operation_id: str):
+        fn = durable_recheck if ctx.deps.durable else recheck_read
+        result = await sync_to_async(fn)(ctx.deps.run_id, ctx.tool_call_id, operation_id)
+        return compact_result(result)
+
     async def plan_steps(ctx, tools: list[str]):
         from .progress import plan
         blocked = [name for name in tools if not available(name, ctx.deps.capabilities)]
@@ -291,7 +296,9 @@ def build_agent(model, *, durable=False):
         fn = durable_plan if ctx.deps.durable else plan
         return await sync_to_async(fn)(ctx.deps.run_id, tools)
 
-    tools.extend([Tool(plan_steps, takes_ctx=True, description='Affiche le plan de cette demande complexe. De 2 à 8 noms d’outils métier dans l’ordre prévu, répétitions permises. N’exécute rien.'),
+    # A saved read can be subject to a per-turn limit, just like a direct web search.
+    tools.extend([Tool(verify_read, takes_ctx=True, sequential=True, description='Vérifie maintenant une lecture du fil avec ses paramètres originaux. Prend son operation_id. Jamais une modification.'),
+                  Tool(plan_steps, takes_ctx=True, description='Affiche le plan de cette demande complexe. De 2 à 8 noms d’outils métier dans l’ordre prévu, répétitions permises. N’exécute rien.'),
                   Tool(read_turn, takes_ctx=True, description='Relit prompt, answer ou operations d’une demande précédente par référence, sans perdre les corrections anciennes.'),
                   Tool(list_earlier_turns, takes_ctx=True, description='Retrouve les demandes plus anciennes du fil courant, par 10 de la plus récente à la plus ancienne. Suite via next_offset. Détails via read_turn.'),
                   Tool(load_tools, takes_ctx=True, description='Active les schémas complets du catalogue:\n' + catalog),
@@ -300,9 +307,6 @@ def build_agent(model, *, durable=False):
                   instructions=SYSTEM, tools=tools, event_stream_handler=stream_events, retries=2)
     @agent.output_validator
     async def require_resolved_decision(ctx, output):
-        if isinstance(output, str) and repair_targets(ctx.messages):
-            from pydantic_ai import ModelRetry
-            raise ModelRetry('Corrige l’appel refusé avant exécution ou demande la précision indispensable avec ask_question_custom.')
         if isinstance(output, str) and decision_pending(ctx.messages) and not can_report_options(ctx.messages):
             from pydantic_ai import ModelRetry
             raise ModelRetry('Une décision reste requise par un outil. Utilise ask_question_custom; tu peux encore lire les disponibilités avant de la formuler.')

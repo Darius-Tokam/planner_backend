@@ -27,7 +27,8 @@ def digest(value):
 
 def emit(run_id, kind, data, *, key=None):
     with transaction.atomic():
-        run = AgentRun.objects.select_for_update().get(pk=run_id)
+        # Streaming can emit dozens of events. Lock only the sequence, not the transcript.
+        run = AgentRun.objects.select_for_update().only('next_seq').get(pk=run_id)
         key = key or str(uuid4())
         existing = AgentEvent.objects.filter(run=run, key=key).first()
         if existing:
@@ -62,6 +63,8 @@ def public_card(result):
         sources = (result.get('data') or {}).get('results', [])
         if sources:
             card['web_sources'] = [{'title': row['title'], 'url': row['url']} for row in sources]
+    if result.get('tool') == 'lookup_places' and (result.get('data') or {}).get('attribution'):
+        card['osm'] = True
     if result.get('tool') == 'estimate_trip':
         data = result.get('data') or {}
         if data.get('attribution') or data.get('provider') == 'OSRM · OpenStreetMap':
@@ -105,7 +108,10 @@ def commit_operation(run_id, call_id, tool, arguments, execute):
             logger.warning('runtime tool failed tool=%s error_type=%s', tool, type(exc).__name__)
             result = {'success': False, 'data': {}, 'issue': 'echec', 'cause': cause,
                       'message': 'L’outil a échoué. Ses écritures ont été annulées.'}
-        result = {**result, 'operation_id': str(operation.pk), 'tool_call_id': call_id, 'tool': tool}
+        from .policy import EFFECTS
+        result = {**result, 'operation_id': str(operation.pk), 'tool_call_id': call_id, 'tool': tool,
+                  'observed_at': operation.created_at.isoformat(),
+                  'access': 'effect' if tool in EFFECTS else 'read'}
         from .capabilities import read_outcome
         if outcome := read_outcome(tool, result):
             result['outcome'] = outcome
@@ -113,6 +119,16 @@ def commit_operation(run_id, call_id, tool, arguments, execute):
         operation.save(update_fields=['result'])
         emit(run.pk, 'tool_result', public_card(result), key=f'operation:{operation.pk}')
         return result
+
+
+def observation(operation):
+    """Facts for history, without payloads, private arguments or live authorization."""
+    result = operation.result
+    receipt = (result.get('receipt') or {}).get('statut')
+    return {'operation_id': str(operation.pk), 'tool': operation.tool,
+            'observed_at': operation.created_at.isoformat(),
+            **{k: result[k] for k in ('access', 'success', 'cause', 'outcome', 'issue') if k in result},
+            **({'receipt_status': receipt} if receipt else {})}
 
 
 def history_metadata(run, error=None):

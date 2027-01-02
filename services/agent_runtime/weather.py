@@ -158,7 +158,8 @@ def execute(user, city, province=None, view='forecast'):
                    and query and query in {_key(n) for n in names.values() if n}]
         if not matches:
             return ToolResult(False, cause='place_not_found',
-                              message="Ville absente du répertoire météo canadien. Demande une ville couverte.")
+                              data={'city': city, 'province': province, 'source': SOURCE},
+                              message="Aucune station à ce nom dans ce périmètre. lookup_places fournit la municipalité d’un secteur.")
         if len(matches) > 1:
             return ToolResult(False, cause='ambiguous_place',
                               data={'choices': [f'{name}, {site[:2].upper()}' for site, name in matches]},

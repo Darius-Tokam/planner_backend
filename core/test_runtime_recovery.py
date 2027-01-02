@@ -16,7 +16,7 @@ from core.models import Conversation, Task, UserPlace
 from services.agent_runtime import progress, store
 from services.agent_runtime.admission import admit
 from services.agent_runtime.engine import Dependencies, build_agent
-from services.agent_runtime.tools import execute_call, resume_interaction
+from services.agent_runtime.tools import execute_call, recheck_read, resume_interaction
 
 
 class RecoveryTests(TransactionTestCase):
@@ -33,6 +33,151 @@ class RecoveryTests(TransactionTestCase):
     def agent(self, stream):
         deps = Dependencies(str(self.run.pk), str(self.run.invocations.get().pk))
         return async_to_sync(build_agent(FunctionModel(stream_function=stream)).run)('Essai', deps=deps)
+
+    def test_provider_exception_returns_evidence_then_model_selects_different_tool(self):
+        async def stream(messages, info):
+            results = [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
+            if not results:
+                yield {0: DeltaToolCall(name='get_weather', tool_call_id='one', json_args='{"city":"A"}')}
+            elif len(results) == 1:
+                self.assertEqual(results[0]['cause'], 'provider_error')
+                self.assertEqual(results[0]['outcome'], 'unavailable')
+                self.assertEqual(results[0]['access'], 'read')
+                self.assertTrue(results[0]['observed_at'])
+                self.assertNotIn('secret', str(results))
+                self.assertTrue(info.allow_text_output)
+                yield {0: DeltaToolCall(name='list_tasks', tool_call_id='two', json_args='{}')}
+            else:
+                self.assertEqual(results[-1]['outcome'], 'empty')
+                yield 'Résultat indépendant.'
+        with patch('services.agent_runtime.weather.execute', side_effect=RuntimeError('secret')):
+            self.assertEqual(self.agent(stream).output, 'Résultat indépendant.')
+        self.assertEqual(self.run.operations.count(), 2)
+
+    def test_every_tool_records_scope_and_time_without_adding_them_to_public_card(self):
+        from services.agent_runtime import catalog, policy
+        from services.agent_runtime.engine import compact_result
+        for name in set(catalog.TOOL_MAP) - policy.EXCLUDED:
+            with self.subTest(name=name):
+                result = store.commit_operation(self.run.pk, 'call-' + name, name, {},
+                    lambda: {'success': False, 'cause': 'service_error', 'data': {'large': 'x' * 17000}})
+                shown = compact_result(result)
+                self.assertEqual(shown['access'], 'effect' if name in policy.EFFECTS else 'read')
+                self.assertTrue(shown['observed_at'])
+                self.assertEqual(shown['cause'], 'service_error')
+                self.assertTrue(shown['data']['truncated'])
+                self.assertNotIn('large', str(store.public_card(result)))
+
+    def test_oversize_last_turn_retains_failures_but_not_contents(self):
+        from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
+        self.run.status = 'completed'
+        self.run.messages = json.loads(ModelMessagesTypeAdapter.dump_json([
+            ModelRequest(parts=[UserPromptPart(content='x' * 50000)])]))
+        self.run.save(update_fields=['messages', 'status'])
+        store.commit_operation(self.run.pk, 'read', 'list_tasks', {'text': 'private'},
+            lambda: {'success': False, 'cause': 'provider_error', 'data': {'text': 'private'}})
+        turn = admit(self.user, self.run.conversation_id, uuid4(), 'Vérifie.', 'followup')
+        facts = turn.context['last_observations']
+        self.assertEqual(facts[0]['tool'], 'list_tasks')
+        self.assertFalse(facts[0]['success'])
+        self.assertEqual(facts[0]['outcome'], 'unavailable')
+        self.assertNotIn('private', json.dumps(facts))
+
+    @patch.dict(os.environ, PLANNER_ROUTING='osm', PLANNER_PHOTON_URL='https://geo.example.test',
+                PLANNER_OSRM_DRIVE_URL='https://routes.example.test')
+    @patch('services.routing.estimate')
+    @patch('services.routing.photon_search')
+    def test_no_automatic_homonym_selection_and_no_coordinates_in_candidates(self, lookup, estimate):
+        from services.agent_runtime.capabilities import snapshot
+        flags = snapshot(self.user)
+        self.assertFalse(flags['profile_address_lookup'])
+        self.assertTrue(flags['place_lookup'])
+        district = dict(name='Nord', label='Nord, Ville, Québec', city=False, municipality='Ville',
+                        region='Québec', kind='district', latitude=48.4, longitude=-71.2)
+        other = dict(name='Nord', label='Nord', city=False, kind='other', latitude=50.3, longitude=-71.)
+        end = dict(name='Sud', label='Sud', city=True, latitude=46., longitude=-70.)
+        args = dict(origin_query='Nord', destination_query='Sud', departure='15:00',
+                    date='2027-01-06', time_source='Essai')
+        lookup.return_value = [other, district]
+        result = self.tool('estimate_trip', **args)
+        self.assertEqual(result['cause'], 'ambiguous_place')
+        self.assertEqual(result['data']['field'], 'origin_query')
+        options = self.tool('lookup_places', query='Nord')
+        self.assertTrue(store.public_card(options)['osm'])
+        self.assertNotIn('latitude', json.dumps(options))
+        self.assertNotIn('longitude', json.dumps(result))
+        selected = options['data']['candidates'][1]
+        self.assertEqual(selected['municipality'], 'Ville')
+        self.assertEqual(selected['kind'], 'district')
+        args.update(origin_ref=selected['ref'])
+        lookup.return_value = [other]
+        stale = self.tool('estimate_trip', **args)
+        self.assertEqual(stale['cause'], 'ambiguous_place')
+        estimate.assert_not_called()
+        lookup.side_effect = [[district, other], [end]]
+        estimate.return_value = dict(minutes=25, metres=25000, traffic=False)
+        route = self.tool('estimate_trip', **args)
+        self.assertTrue(route['success'], route)
+        self.assertEqual(estimate.call_args.args[0].latitude, district['latitude'])
+        self.assertEqual(route['data']['arrival'], '15:25')
+        self.assertFalse(self.user.places.exists())
+
+    def test_unverified_external_reference_never_replaces_owned_place(self):
+        args = dict(date='2027-01-02', origin_id=1, destination_id=2, origin_ref='f'*16, departure='12:00')
+        self.assertEqual(self.tool('estimate_trip', **args)['cause'], 'invalid_arguments')
+
+    def test_recheck_observes_new_data_and_replay_preserves_the_original_check(self):
+        original = self.tool('list_tasks')
+        self.assertEqual(original['outcome'], 'empty')
+        Task.objects.create(user=self.user, title='Documenter')
+        observed = recheck_read(self.run.pk, 'new', original['operation_id'])
+        self.assertNotEqual(observed['operation_id'], original['operation_id'])
+        self.assertEqual(len(observed['data']['tasks']), 1)
+        Task.objects.create(user=self.user, title='Réviser')
+        self.assertEqual(recheck_read(self.run.pk, 'new', original['operation_id']), observed)
+        self.assertEqual(self.run.operations.count(), 2)
+
+    def test_recheck_forbids_changes_other_chats_and_withdrawn_consent(self):
+        from services.agent_runtime.policy import EFFECTS
+        for name in EFFECTS:
+            original = store.commit_operation(self.run.pk, str(uuid4()), name, {}, lambda: {'success': False})
+            check = recheck_read(self.run.pk, str(uuid4()), original['operation_id'])
+            self.assertEqual(check['cause'], 'not_a_read', name)
+        read = self.tool('list_tasks')
+        for owner in (self.user, get_user_model().objects.create_user('elsewhere')):
+            other = Conversation.objects.create(user=owner)
+            later = admit(owner, other.pk, uuid4(), 'Vérifie', 'follow')
+            check = recheck_read(later.pk, 'bad', read['operation_id'])
+            self.assertEqual(check['cause'], 'result_not_found')
+            self.assertFalse(later.operations.exists())
+        self.user.profile.ai_consent_at = None
+        self.user.profile.save()
+        self.assertEqual(recheck_read(self.run.pk, 'withdrawn', read['operation_id'])['cause'], 'ai_consent_required')
+
+    @patch.dict(os.environ, PLANNER_ROUTING='osm', PLANNER_PHOTON_URL='https://geo.example.test',
+                PLANNER_OSRM_DRIVE_URL='https://routes.example.test')
+    @patch('services.agent_runtime.trip.execute')
+    def test_model_can_recheck_validated_parameters_in_a_later_turn(self, execute):
+        from services.agent.tools.base import ToolResult
+        execute.return_value = ToolResult(True, data={'minutes': 42})
+        args = dict(origin_query='A1', destination_query='B2', departure='15:00',
+                    date='2027-01-06', time_source='Essai', city_centres=['destination'])
+        first = self.tool('estimate_trip', **args)
+        self.run.status = 'completed'
+        self.run.save(update_fields=['status'])
+        self.run = admit(self.user, self.run.conversation_id, uuid4(), 'Vérifie', 'check')
+        async def stream(messages, info):
+            results = [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
+            if not results:
+                yield {0: DeltaToolCall(name='verify_read', tool_call_id='verify',
+                    json_args=json.dumps({'operation_id': first['operation_id']}))}
+            else:
+                self.assertEqual(results[-1]['data']['minutes'], 42)
+                yield 'Vérifié.'
+        self.agent(stream)
+        self.assertEqual(execute.call_count, 2)
+        self.assertEqual(execute.call_args_list[0].kwargs, execute.call_args_list[1].kwargs)
+        self.assertEqual(self.run.operations.get().arguments, args)
 
     def test_empty_reads_are_visible_in_live_and_restored_progress(self):
         for name in ('list_tasks', 'list_goals', 'list_blocks', 'list_reminders', 'search_places'):
@@ -82,19 +227,21 @@ class RecoveryTests(TransactionTestCase):
         async_to_sync(build_agent(FunctionModel(stream_function=stream)).run)('Essai', deps=deps)
         self.assertFalse(self.run.events.filter(kind='plan').exists())
 
-    def test_repair_expires_after_two_attempts_and_never_retries_an_unverified_receipt(self):
-        from services.agent_runtime.decision import repair_targets
-        from pydantic_ai.messages import ModelRequest, UserPromptPart
-        def returned(content):
-            return ModelRequest(parts=[ToolReturnPart(tool_name='create_task', content=content, tool_call_id='call')])
-        invalid = self.tool('create_task', unexpected=1)
-        self.assertEqual(repair_targets([returned(invalid)]), {'create_task'})
-        self.assertEqual(repair_targets([returned(invalid)] * 3), set())
-        self.assertEqual(repair_targets([returned(invalid), ModelRequest(parts=[UserPromptPart(content='Suite')])]), set())
-        for item in [{'receipt': {'statut': 'a_verifier'}}, {'operation_id': 'op'}]:
-            self.assertEqual(repair_targets([returned({**invalid, **item})]), set())
+    def test_rejected_call_can_end_with_an_explanation_without_forced_tool_choice(self):
+        async def stream(messages, info):
+            results = [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
+            if not results:
+                yield {0: DeltaToolCall(name='create_task', tool_call_id='bad', json_args='{"bad":"x"}')}
+                return
+            self.assertTrue(info.allow_text_output)
+            self.assertFalse(results[-1]['repair']['executed'])
+            self.assertNotIn('operation_id', results[-1])
+            yield 'Aucune modification.'
+        self.assertEqual(self.agent(stream).output, 'Aucune modification.')
+        self.assertFalse(self.run.operations.exists())
+        self.assertTrue(self.run.events.filter(kind='text').exists())
 
-    def test_invalid_arguments_force_repair_before_final_text_without_replaying_success(self):
+    def test_model_can_repair_without_replaying_success(self):
         async def stream(messages, info):
             results = [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
             if not results:
@@ -102,9 +249,9 @@ class RecoveryTests(TransactionTestCase):
             elif len(results) == 1:
                 yield {0: DeltaToolCall(name='create_goal', tool_call_id='bad', json_args='{"titre":"Projet"}')}
             elif len(results) == 2:
-                self.assertFalse(info.allow_text_output)
+                self.assertTrue(info.allow_text_output)
                 self.assertIn('title', results[-1]['data']['allowed_fields'])
-                self.assertNotIn('create_task', [t.name for t in info.function_tools])
+                self.assertIn('create_task', [t.name for t in info.function_tools])
                 yield {0: DeltaToolCall(name='create_goal', tool_call_id='fix',
                                        json_args='{"title":"Projet","goal_type":"short_term"}')}
             else:
@@ -120,7 +267,7 @@ class RecoveryTests(TransactionTestCase):
             results = [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
             field = {'id': 'days', 'label': 'Jours', 'type': 'checkbox'}
             if results:
-                self.assertFalse(info.allow_text_output)
+                self.assertTrue(info.allow_text_output)
                 self.assertIn('deux options', str(results[-1]))
                 field['options'] = [{'label': d, 'value': d} for d in ('Lundi', 'Mardi')]
             yield {0: DeltaToolCall(name='ask_question_custom', tool_call_id='q'+str(len(results)),

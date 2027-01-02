@@ -119,42 +119,8 @@ def check_progress(messages):
         raise NoProgress(last[0], last[2])
 
 
-def repair_targets(messages):
-    """At most two repair rounds per turn, reconstructed across checkpoints.
-
-    Only explicit pre-execution rejections qualify. A completed tool, a refusal,
-    an uncertain receipt or an empty lookup never authorizes an automatic replay.
-    """
-    rounds, targets = 0, set()
-    for message in messages:
-        # A model step spent on a lookup also consumes a repair round. A
-        # missing dependency must not trap the model in forced-tool mode.
-        if targets and any(isinstance(part, ToolReturnPart) for part in message.parts):
-            rounds += 1
-        rejected = set()
-        for part in message.parts:
-            if isinstance(part, UserPromptPart):
-                rounds, targets = 0, set()
-            elif isinstance(part, ToolReturnPart) and isinstance(part.content, dict):
-                result = part.content
-                repair = result.get('repair')
-                if (isinstance(repair, dict) and repair.get('tool') == part.tool_name
-                        and repair.get('executed') is False and result.get('success') is False
-                        and not result.get('operation_id') and not result.get('receipt')):
-                    rejected.add(part.tool_name)
-                elif part.tool_name == 'ask_question_custom' and result.get('success'):
-                    targets.clear()
-                elif result.get('outcome') in ('empty', 'unavailable') or result.get('cause') == 'capability_unavailable':
-                    targets.clear()
-                elif part.tool_name in targets:
-                    targets.discard(part.tool_name)
-        if rejected:
-            targets.update(rejected)
-    return targets if rounds < 2 else set()
-
-
 def previous_effect(messages, name, arguments):
-    """A repair must not replay a matching completed or uncertain action in this turn."""
+    """Do not replay a matching completed or uncertain action in this turn."""
     matches = set()
     def public_args(values):
         return {key: value for key, value in values.items() if key not in ('depends_on', 'confirm')}
@@ -186,15 +152,13 @@ class DecisionModel(WrapperModel):
     def parameters(self, messages, settings, parameters):
         check_progress(messages)
         pending = pending_decisions(messages)
-        repair = repair_targets(messages)
-        if not pending and not repair:
+        if not pending:
             return settings, parameters
         # Offering tools is a hint. The executor checks again before every effect.
         available = [tool for tool in parameters.function_tools
-                     if (not repair or tool.name not in policy.EFFECTS or tool.name in repair)
-                     and not any(policy.touches(tool.name, {}, scope) for scope in pending.values())]
+                     if not any(policy.touches(tool.name, {}, scope) for scope in pending.values())]
         settings = dict(settings or {})
-        report = not repair and can_report_options(messages, pending)
+        report = can_report_options(messages, pending)
         if self.system == 'deepseek' and not report:
             # DeepSeek only supports required tool choice without thinking.
             settings['extra_body'] = {**settings.get('extra_body', {}), 'thinking': {'type': 'disabled'}}

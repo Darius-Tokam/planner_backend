@@ -46,6 +46,10 @@ def admit(user, conversation_id, turn_id, message, fingerprint, files=(), docume
         # The full receipts remain accessible via read_tool_result references.
         from core.models import AgentOperation
         from .policy import EFFECTS
+        if latest and not kept:
+            # Keep references when the last turn alone exceeds the history budget.
+            context['last_observations'] = [store.observation(op) for op in reversed(list(
+                latest.operations.only('tool', 'result', 'created_at').order_by('-created_at')[:8]))]
         interrupted = AgentOperation.objects.filter(run__conversation=conversation,
             run__status__in=('interrupted', 'cancelled'), tool__in=EFFECTS).select_related('run')
         if latest:
