@@ -4,7 +4,8 @@ Faille « horaire de matchs » (vécue par l'ami de Darius, 2026-08-05) : un
 (Task + ScheduledBlock verrouillé), jamais un bloc récurrent hebdomadaire
 anonyme répété à vie.
 """
-from datetime import time
+from datetime import date, time, timedelta
+from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.test import TestCase
@@ -139,12 +140,19 @@ class DatedEventsImportTest(TestCase):
         # Vécu e2e manuscrit: page sans année -> Gemini a renvoyé 2023 et
         # l'import a créé 14 placements fantômes en 2023. La garde avance
         # l'année jusqu'à la fenêtre plausible (>= aujourd'hui - 180 j).
-        from django.utils import timezone
-        today = timezone.localdate()
-        self._run([{'name': 'Match fantôme', 'date': f'{today.year - 3}-08-29',
-                    'start_time': '18:00', 'end_time': '19:30'}])
+        with patch('django.utils.timezone.localdate', return_value=date(2027, 1, 2)):
+            self._run([{'name': 'Match fantôme', 'date': '2023-08-29',
+                        'start_time': '18:00', 'end_time': '19:30'}])
         sb = ScheduledBlock.objects.get(user=self.user)
-        self.assertGreaterEqual(sb.date, today.replace(month=1, day=1))
+        self.assertEqual(sb.date, date(2026, 8, 29))
+
+    def test_normalization_uses_rolling_window_across_new_year(self):
+        for today in (date(2026, 12, 31), date(2027, 1, 1), date(2027, 1, 2)):
+            with self.subTest(today=today), patch('django.utils.timezone.localdate', return_value=today):
+                cutoff = today - timedelta(days=180)
+                older = cutoff - timedelta(days=1)
+                self.assertEqual(self.proc._normalize_future_date(cutoff), cutoff)
+                self.assertEqual(self.proc._normalize_future_date(older), older.replace(year=2027))
 
     def test_recent_past_date_kept_intact(self):
         # Le 25 juillet vs aujourd'hui 5 août: 11 jours dans le passé, date
